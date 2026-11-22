@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1794732917804,
+  "lastUpdate": 1795339654847,
   "repoUrl": "https://github.com/bielu/Bielu.PersistentQueues",
   "entries": {
     "Regression Benchmarks": [
@@ -6656,6 +6656,172 @@ window.BENCHMARK_DATA = {
             "value": 55520375.166666664,
             "unit": "ns",
             "range": "± 763788.2755077451"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Arkadiusz Biel",
+            "username": "bielu",
+            "email": "2244074+bielu@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3c5f164139abd4e05d990df106bceb4bf5c0159e",
+          "message": "Merge pull request #90 from bielu/deps/zonetree-2.0\n\ndeps!: upgrade ZoneTree to 2.0.5 and LightningDB to 0.23.1",
+          "timestamp": "2026-10-29T06:52:02Z",
+          "url": "https://github.com/bielu/Bielu.PersistentQueues/commit/3c5f164139abd4e05d990df106bceb4bf5c0159e"
+        },
+        "date": 1795339653426,
+        "tool": "benchmarkdotnet",
+        "benches": [
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.Enqueue(MessageCount: 100, MessageDataSize: 64)",
+            "value": 7992111.5,
+            "unit": "ns",
+            "range": "± 108208.62944133165"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveAndAcknowledgeAsync(MessageCount: 100, MessageDataSize: 64)",
+            "value": 8031853.714285715,
+            "unit": "ns",
+            "range": "± 210465.8882118352"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchReceiveAndAcknowledgeAsync(MessageCount: 100, MessageDataSize: 64)",
+            "value": 1398651.6,
+            "unit": "ns",
+            "range": "± 134489.9536921412"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveLaterAsync(MessageCount: 100, MessageDataSize: 64)",
+            "value": 8059466.1,
+            "unit": "ns",
+            "range": "± 552008.8815193621"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.MoveToAsync(MessageCount: 100, MessageDataSize: 64)",
+            "value": 8535179.633333333,
+            "unit": "ns",
+            "range": "± 581161.9857530338"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchMixedOperationsAsync(MessageCount: 100, MessageDataSize: 64)",
+            "value": 1616630.7142857143,
+            "unit": "ns",
+            "range": "± 153659.28527323468"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.Enqueue(MessageCount: 100, MessageDataSize: 512)",
+            "value": 7928732.846153846,
+            "unit": "ns",
+            "range": "± 449642.83767004934"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveAndAcknowledgeAsync(MessageCount: 100, MessageDataSize: 512)",
+            "value": 8318210.857142857,
+            "unit": "ns",
+            "range": "± 149904.35159889693"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchReceiveAndAcknowledgeAsync(MessageCount: 100, MessageDataSize: 512)",
+            "value": 1545499.7307692308,
+            "unit": "ns",
+            "range": "± 117006.9660370369"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveLaterAsync(MessageCount: 100, MessageDataSize: 512)",
+            "value": 9049713.857142856,
+            "unit": "ns",
+            "range": "± 1384392.363943869"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.MoveToAsync(MessageCount: 100, MessageDataSize: 512)",
+            "value": 8713086.357142856,
+            "unit": "ns",
+            "range": "± 513963.1239498469"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchMixedOperationsAsync(MessageCount: 100, MessageDataSize: 512)",
+            "value": 1641365.357142857,
+            "unit": "ns",
+            "range": "± 149202.88371767596"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.Enqueue(MessageCount: 1000, MessageDataSize: 64)",
+            "value": 81136676.96153846,
+            "unit": "ns",
+            "range": "± 2718023.5563832843"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveAndAcknowledgeAsync(MessageCount: 1000, MessageDataSize: 64)",
+            "value": 82170057.25,
+            "unit": "ns",
+            "range": "± 447414.99909777177"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchReceiveAndAcknowledgeAsync(MessageCount: 1000, MessageDataSize: 64)",
+            "value": 46240068,
+            "unit": "ns",
+            "range": "± 316787.90540353896"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveLaterAsync(MessageCount: 1000, MessageDataSize: 64)",
+            "value": 81852967.26923077,
+            "unit": "ns",
+            "range": "± 2859139.5971980556"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.MoveToAsync(MessageCount: 1000, MessageDataSize: 64)",
+            "value": 87050948.42857143,
+            "unit": "ns",
+            "range": "± 760352.3214999604"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchMixedOperationsAsync(MessageCount: 1000, MessageDataSize: 64)",
+            "value": 50215323.53333333,
+            "unit": "ns",
+            "range": "± 673186.6757327598"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.Enqueue(MessageCount: 1000, MessageDataSize: 512)",
+            "value": 80488643.5,
+            "unit": "ns",
+            "range": "± 2227325.5567385377"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveAndAcknowledgeAsync(MessageCount: 1000, MessageDataSize: 512)",
+            "value": 85544396.92857143,
+            "unit": "ns",
+            "range": "± 1833679.5442613557"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchReceiveAndAcknowledgeAsync(MessageCount: 1000, MessageDataSize: 512)",
+            "value": 55850288.85714286,
+            "unit": "ns",
+            "range": "± 870233.8396347057"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.ReceiveLaterAsync(MessageCount: 1000, MessageDataSize: 512)",
+            "value": 109192336.13333334,
+            "unit": "ns",
+            "range": "± 38021512.63335716"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.MoveToAsync(MessageCount: 1000, MessageDataSize: 512)",
+            "value": 94542553.76923077,
+            "unit": "ns",
+            "range": "± 1108732.4067597913"
+          },
+          {
+            "name": "Bielu.PersistentQueues.Benchmarks.RegressionBenchmark.BatchMixedOperationsAsync(MessageCount: 1000, MessageDataSize: 512)",
+            "value": 61972981.071428575,
+            "unit": "ns",
+            "range": "± 978960.1764340581"
           }
         ]
       }
