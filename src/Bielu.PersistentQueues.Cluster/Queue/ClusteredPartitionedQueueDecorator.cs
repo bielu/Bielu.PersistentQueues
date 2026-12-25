@@ -60,6 +60,10 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
     // Partitions this node took over as primary but has not finished syncing; their replica
     // copies must not be trimmed, since the primary may still be missing messages.
     private readonly ConcurrentDictionary<string, byte> _unsyncedPrimaryPartitions = new();
+    // Queues assigned while this node knew no other active node. It may be joining a running
+    // cluster, so owning every partition is only a guess until the first peer is discovered.
+    // Guarded by _reconcileLock.
+    private readonly HashSet<string> _provisionalQueues = new();
     private int _clusterStarted;
     private bool _disposed;
 
@@ -485,9 +489,15 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
 
     private void AssignPartitions(string queueName, int partitionCount)
     {
-        var activeNodes = _coordinator.GetActiveMembers();
-        if (activeNodes.Count > 0)
+        lock (_reconcileLock)
         {
+            var activeNodes = _coordinator.GetActiveMembers();
+            if (activeNodes.Count == 0)
+                return;
+
+            if (_assignment.GetAssignments(queueName).Count == 0 && !HasActivePeers(activeNodes))
+                _provisionalQueues.Add(queueName);
+
             _assignment.AssignPartitions(queueName, partitionCount, activeNodes);
         }
     }
@@ -569,15 +579,21 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
     /// primary of a partition it copies the partition from the previous primary (or, when that
     /// node is gone, from the previous replica, which holds the replicated copy). When it becomes
     /// the replica it copies the partition from the new primary.
+    /// A node that joins a running cluster starts out assuming it owns everything. On first
+    /// contact it therefore compares against the owners the cluster had without it, so that it
+    /// also pulls the partitions it keeps as primary.
     /// </remarks>
     private void ReconcileAssignments()
     {
         lock (_reconcileLock)
         {
             var localNodeId = _coordinator.LocalNode.NodeId;
+            var activeNodes = _coordinator.GetActiveMembers();
             var previous = SnapshotAssignments();
+            if (HasActivePeers(activeNodes))
+                ResolveProvisionalOwners(previous, activeNodes);
 
-            _assignment.Rebalance(_coordinator.GetActiveMembers());
+            _assignment.Rebalance(activeNodes);
 
             foreach (var (key, current) in SnapshotAssignments())
             {
@@ -601,6 +617,31 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
                 }
             }
         }
+    }
+
+    private bool HasActivePeers(IReadOnlyList<NodeInfo> activeNodes) =>
+        activeNodes.Any(n => n.NodeId != _coordinator.LocalNode.NodeId);
+
+    /// <summary>
+    /// Replaces the provisional owners in <paramref name="previous"/> with the owners the
+    /// partitions had among the other active nodes before this node joined.
+    /// </summary>
+    private void ResolveProvisionalOwners(Dictionary<string, (Guid Primary, Guid Replica)> previous,
+        IReadOnlyList<NodeInfo> activeNodes)
+    {
+        if (_provisionalQueues.Count == 0)
+            return;
+
+        var peers = PartitionAssignmentTable.OrderNodes(
+            activeNodes.Where(n => n.NodeId != _coordinator.LocalNode.NodeId).ToList());
+
+        foreach (var assignment in _provisionalQueues.SelectMany(_assignment.GetAssignments))
+        {
+            previous[assignment.PartitionKey] = PartitionAssignmentTable.ComputeOwners(
+                assignment.PartitionIndex, peers, _config.ReplicationFactor);
+        }
+
+        _provisionalQueues.Clear();
     }
 
     private Dictionary<string, (Guid Primary, Guid Replica)> SnapshotAssignments() =>
