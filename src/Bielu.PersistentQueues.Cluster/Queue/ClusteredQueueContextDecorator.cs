@@ -12,10 +12,14 @@ internal interface IConsumptionObserver
     /// <summary>Called right before the outcome of messages is committed.</summary>
     /// <param name="consumed">Messages that were processed or moved to another queue.</param>
     /// <param name="retained">Messages that were delayed or dead-lettered, and can therefore return.</param>
-    void OnCommitting(IReadOnlyList<Message> consumed, IReadOnlyList<Message> retained);
+    /// <returns>The reservations to settle once the commit completed or failed.</returns>
+    IReadOnlyList<ConsumptionReservation> OnCommitting(IReadOnlyList<Message> consumed, IReadOnlyList<Message> retained);
+
+    /// <summary>Called when that commit succeeded. Only now may replica copies be trimmed.</summary>
+    void OnCommitted(IReadOnlyList<ConsumptionReservation> reservations);
 
     /// <summary>Called when that commit failed.</summary>
-    void OnCommitFailed(IReadOnlyList<Message> consumed);
+    void OnCommitFailed(IReadOnlyList<ConsumptionReservation> reservations);
 }
 
 /// <summary>
@@ -31,22 +35,23 @@ internal class ClusteredQueueContextDecorator(IQueueContext inner, IReadOnlyList
     /// <inheritdoc />
     public void CommitChanges()
     {
-        // Reported before the commit: once it completes, another consumer can bring a message back
-        // and delay it, and a late report would then mark that live message as consumed.
-        var report = _consumed.Count > 0 || _retained.Count > 0;
-        if (report)
-            observer.OnCommitting(_consumed, _retained);
+        // Announced before the commit: once it completes, another consumer can bring a message back
+        // and delay it. That discards the reservation, so the late confirmation has no effect.
+        var reservations = _consumed.Count > 0 || _retained.Count > 0
+            ? observer.OnCommitting(_consumed, _retained)
+            : [];
 
         try
         {
             inner.CommitChanges();
         }
-        catch when (report)
+        catch
         {
-            observer.OnCommitFailed(_consumed);
+            observer.OnCommitFailed(reservations);
             throw;
         }
 
+        observer.OnCommitted(reservations);
         _consumed.Clear();
         _retained.Clear();
     }
