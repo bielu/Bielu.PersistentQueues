@@ -35,8 +35,6 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(30);
     private const int MaxSyncPageMessages = 1000;
     private const int SyncMessageOverheadBytes = 512;
-    private const int MaxIdPageSize = 10_000;
-    private const int IdOverheadBytes = 128;
 
     private readonly ILogger _logger;
     private readonly int _maxPayloadBytes;
@@ -56,8 +54,8 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     /// <param name="logger">The logger instance.</param>
     /// <param name="maxPayloadBytes">The maximum size of a single request or response frame.</param>
     /// <remarks>
-    /// The listener does not authenticate peers and only accepts writes and reads for partition
-    /// sub-queues. Expose the replication port only to other cluster nodes.
+    /// The listener does not authenticate peers and only accepts writes, reads and trims for
+    /// partition sub-queues. Expose the replication port only to other cluster nodes.
     /// </remarks>
     public TcpReplicationProtocol(IMessageStore store, IPEndPoint replicationEndpoint, ILogger<TcpReplicationProtocol> logger,
         int maxPayloadBytes = ClusterConfiguration.DefaultMaxPayloadBytes)
@@ -176,47 +174,6 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
             // An empty result would be indistinguishable from an empty partition, so report the failure.
             throw new ClusterReplicationException(queueName,
                 $"Sync of partition {queueName} from {sourceEndpoint} failed: {ex.Message}", ex);
-        }
-    }
-
-    /// <inheritdoc />
-    public async Task<IReadOnlyList<MessageId>> ListReplicaMessageIdsAsync(
-        IPEndPoint replicaEndpoint,
-        string queueName,
-        DateTime sentBefore,
-        MessageId? afterMessageId,
-        CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            var request = new ReplicationRequest
-            {
-                Type = ReplicationMessageType.ListMessageIds,
-                QueueName = queueName,
-                SentBefore = sentBefore,
-                AfterSourceInstanceId = afterMessageId?.SourceInstanceId,
-                AfterMessageIdentifier = afterMessageId?.MessageIdentifier
-            };
-
-            var response = await RequestFrameAsync<MessageIdsResponse>(replicaEndpoint, request, cancellationToken).ConfigureAwait(false);
-
-            if (response is not { Succeeded: true })
-                throw new ClusterReplicationException(queueName, $"Replica {replicaEndpoint} could not list partition {queueName}.");
-
-            return response.MessageIds?.Select(FromWireMessageId).ToList().AsReadOnly() ?? (IReadOnlyList<MessageId>)Array.Empty<MessageId>();
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (ClusterReplicationException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new ClusterReplicationException(queueName,
-                $"Listing partition {queueName} on {replicaEndpoint} failed: {ex.Message}", ex);
         }
     }
 
@@ -342,10 +299,6 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
                     await HandleSyncPartitionAsync(request, stream, token).ConfigureAwait(false);
                     break;
 
-                case ReplicationMessageType.ListMessageIds:
-                    await HandleListMessageIdsAsync(request, stream, token).ConfigureAwait(false);
-                    break;
-
                 case ReplicationMessageType.Trim:
                     await HandleTrimAsync(request, stream, token).ConfigureAwait(false);
                     break;
@@ -423,36 +376,6 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
         {
             _logger.LogWarning(ex, "Error handling sync partition request for {QueueName}", request.QueueName);
             response = new SyncResponse { Succeeded = false };
-        }
-
-        await WriteFrameAsync(stream, response, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task HandleListMessageIdsAsync(ReplicationRequest request, NetworkStream stream, CancellationToken cancellationToken)
-    {
-        MessageIdsResponse response;
-        try
-        {
-            var queueName = request.QueueName ?? string.Empty;
-            var sentBefore = request.SentBefore ?? DateTime.MinValue;
-
-            // Each ID takes roughly IdOverheadBytes of JSON; keep the page well inside the frame limit.
-            var pageSize = Math.Clamp(_maxPayloadBytes / 2 / IdOverheadBytes, 1, MaxIdPageSize);
-            var ids = IsPartitionQueue(queueName)
-                ? _store.GetMessagesAfter(queueName, ReadCursor(request))
-                    .OrderBy(m => m.Id.MessageIdentifier, MessageIdentifierComparer.Instance)
-                    .Where(m => m.SentAt < sentBefore)
-                    .Take(pageSize)
-                    .Select(m => ToWireMessageId(m.Id))
-                    .ToList()
-                : [];
-
-            response = new MessageIdsResponse { Succeeded = true, MessageIds = ids };
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Error listing message IDs for {QueueName}", request.QueueName);
-            response = new MessageIdsResponse { Succeeded = false };
         }
 
         await WriteFrameAsync(stream, response, cancellationToken).ConfigureAwait(false);
@@ -643,8 +566,7 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     {
         Replicate = 1,
         SyncPartition = 2,
-        ListMessageIds = 3,
-        Trim = 4
+        Trim = 3
     }
 
     private sealed class ReplicationRequest
@@ -655,7 +577,6 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
         public List<ReplicatedMessage>? Messages { get; set; }
         public Guid? AfterSourceInstanceId { get; set; }
         public Guid? AfterMessageIdentifier { get; set; }
-        public DateTime? SentBefore { get; set; }
         public List<WireMessageId>? MessageIds { get; set; }
         public Guid SenderNodeId { get; set; }
     }
@@ -664,12 +585,6 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     {
         public Guid SourceInstanceId { get; set; }
         public Guid MessageIdentifier { get; set; }
-    }
-
-    private sealed class MessageIdsResponse
-    {
-        public bool Succeeded { get; set; }
-        public List<WireMessageId>? MessageIds { get; set; }
     }
 
     private sealed class ReplicatedMessage

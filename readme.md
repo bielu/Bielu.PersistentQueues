@@ -401,6 +401,8 @@ Storage providers are distributed as separate NuGet packages, each implementing 
 - **LMDB** (`Bielu.PersistentQueues.Storage.LMDB`) — High-performance embedded key-value store powered by [LightningDB](https://github.com/CoreyKaylor/Lightning.NET).
 - **ZoneTree** (`Bielu.PersistentQueues.Storage.ZoneTree`) — Pure C# LSM-tree storage with no native dependencies.
 
+> **Upgrading the ZoneTree provider to 2.x:** it builds on ZoneTree 2.0, which converts the store's write-ahead log (WAL) files to a new checksum format the first time the store is opened. Existing data is migrated automatically, but the migration is one-way: a 1.x provider opening the store afterwards reports no error yet silently drops records that were still only in the WAL. Back up the data directory before upgrading if you might need to roll back.
+
 **Extensibility:**
 - Additional storage backends can be added by creating a package that references `Bielu.PersistentQueues` and implements `IMessageStore` and `IStoreTransaction`.
 
@@ -814,9 +816,9 @@ Resolve `IPartitionedQueue` to get the cluster-aware queue:
 - **Writes**: `Enqueue` / `EnqueueToPartition` write locally when this node is the partition's primary, or forward the message to the primary over the regular queue transport. Either way, the node that accepted the write also replicates it to the partition's replica.
 - **Replication**: in `Synchronous` mode the enqueue blocks until the replica acknowledges, and throws `ClusterReplicationException` if the replica is unavailable or rejects the write. The message has already been stored (or forwarded) for the primary at that point, so a retry can create a duplicate. In `Asynchronous` mode replication is fire-and-forget.
 - **Reads**: `ReceiveFromPartition(s)`, `GetActivePartitions` and `GetAvailablePartitions` only cover partitions this node owns as primary.
-- **Ownership**: partitions are assigned round-robin over the active nodes ordered by node id, so every node with the same membership view computes the same owners. When a node joins, leaves or dies, ownership is recomputed. A node that becomes primary copies the partition from the previous primary (or from the previous replica if the primary is gone), and a new replica copies it from the primary.
+- **Ownership**: partitions are assigned round-robin over the active nodes ordered by node id, so every node with the same membership view computes the same owners. When a node joins, leaves or dies, ownership is recomputed. A node that becomes primary copies the partition from the previous primary (or from the previous replica if the primary is gone), and a new replica copies it from the primary. This includes a node that joins or rejoins a running cluster.
 - **Recovery**: nodes keep probing peers they consider dead and fall back to the seed nodes when they have no reachable peers, so a cluster heals after a network partition.
-- **Replica trimming**: every `ReplicaTrimInterval` (default 1 minute, `TimeSpan.Zero` disables it) a primary asks its replica for the messages it holds that are older than `ReplicaTrimGracePeriod` (default 5 minutes), and removes those it no longer stores itself because they were consumed or moved. The grace period covers writes that were forwarded to the primary but reached the replica first. A primary skips this while it is still copying a partition it took over, and stops trimming that partition if the copy fails.
+- **Replica trimming**: a primary records which messages its consumers finished with (processed, moved or dead-lettered) and every `ReplicaTrimInterval` (default 1 minute, `TimeSpan.Zero` disables it) tells the replica to remove those copies, once `ReplicaTrimGracePeriod` (default 1 minute) has passed since they were consumed. Only recorded messages are removed: copies the primary never received, or that are waiting for a `ReceiveLater` retry, stay on the replica.
 
 Ports: gossip listens on the queue port + `GossipPortOffset` (default `1`), and replication listens on the queue port + `GossipPortOffset` + 1. Both must be reachable between nodes.
 
@@ -828,10 +830,13 @@ Addresses: the listeners bind to the queue endpoint address, and peers are told 
 
 **Current limitations**
 
-- Replication copies enqueued messages only, and consumed messages are removed from the replica only on the next trim. After a failover or ownership change the new primary can redeliver messages consumed since the last trim, plus those consumed within the grace period (at-least-once delivery). Consumers should be idempotent.
+- Replication copies enqueued messages only, and trimming is a periodic cleanup, not a guarantee. After a failover, restart or ownership change the new primary can redeliver messages whose copies were not trimmed yet, or all of them when trimming is disabled (at-least-once delivery). Consumers should be idempotent.
 - There is no consensus protocol. Nodes with different membership views (for example while gossip converges) can briefly disagree on ownership. Assignment epochs are tracked per node and are not used to fence stale primaries; only trims are fenced, by the replica's own view of ownership. A stale primary can still replicate writes, which at worst adds duplicate copies.
+- A node that is cut off from its peers (at startup, before gossip reaches them, or during a network split) treats itself as the primary of every partition and accepts writes. When the views converge, writes for a partition whose primary stays on another node remain on the node that accepted them and are not delivered unless that node becomes primary again. The same applies to writes the previous primary accepts during an ownership change, after the new primary finished copying but before the previous one learned about the change.
+- A node that creates a partitioned queue after it has joined does not copy messages other nodes already hold for that queue. Create queues before the cluster starts, for example with `UsePartitioning(strategy, ("orders", 6))`.
 - An ownership change copies the whole partition from its source node. The copy is transferred in pages bounded by `MaxPayloadBytes` and retried with backoff. If it still fails, an error is logged and the partition is served without the missing messages.
-- A message delayed with `ReceiveLater` is out of the store while it waits, so it can be trimmed from the replica, and it is not replicated again when it returns. Copies left on a node that is no longer the primary or the replica of a partition are not trimmed.
+- The record of consumed messages is kept in memory (up to 250,000 per partition). Copies stay on the replica when the primary restarts or loses the partition before trimming them, when the limit is exceeded, or when messages are consumed without the contexts of the cluster-aware queue (for example directly through `Store`). They use storage until they are redelivered and consumed after a failover.
+- A message that returns from a `ReceiveLater` delay or the dead letter queue is not replicated again. The dead letter queue itself is not replicated.
 - `EnablePartitioning`, `DisablePartitioning` and `Repartition` only affect the local node and must be run on every node while the queue is quiesced.
 
 ---

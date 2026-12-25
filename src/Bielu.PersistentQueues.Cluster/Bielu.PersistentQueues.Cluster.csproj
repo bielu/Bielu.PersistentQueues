@@ -19,4 +19,8 @@
     <ProjectReference Include="../Bielu.PersistentQueues/Bielu.PersistentQueues.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Bielu.PersistentQueues.Tests" />
+  </ItemGroup>
+
 </Project>

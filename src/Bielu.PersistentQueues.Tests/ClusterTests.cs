@@ -388,7 +388,7 @@ public class ClusterConfigurationTests
         config.SeedNodes.ShouldNotBeNull();
         config.SeedNodes.Count.ShouldBe(0);
         config.ReplicaTrimInterval.ShouldBe(TimeSpan.FromMinutes(1));
-        config.ReplicaTrimGracePeriod.ShouldBe(TimeSpan.FromMinutes(5));
+        config.ReplicaTrimGracePeriod.ShouldBe(TimeSpan.FromMinutes(1));
     }
 
     [Fact]

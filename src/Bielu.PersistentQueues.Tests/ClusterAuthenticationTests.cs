@@ -54,10 +54,12 @@ public class ClusterAuthenticationTests(ITestOutputHelper output) : TestBase(out
             (await client.ReplicateAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, [message], epoch: 1, ctx.Token)).ShouldBeFalse();
             await Should.ThrowAsync<ClusterReplicationException>(() =>
                 client.SyncPartitionAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, null, ctx.Token));
-            await Should.ThrowAsync<ClusterReplicationException>(() =>
-                client.ListReplicaMessageIdsAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, DateTime.MaxValue, null, ctx.Token));
-
             ctx.Store.PersistedIncoming(ctx.PartitionQueueName).ShouldBeEmpty();
+
+            // Claiming to be the primary is not enough to delete a replica copy
+            ctx.Store.StoreIncoming(message);
+            (await client.TrimReplicaAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, [message.Id], ctx.Token)).ShouldBeFalse();
+            ctx.Store.PersistedIncoming(ctx.PartitionQueueName).ShouldHaveSingleItem().Id.ShouldBe(message.Id);
         });
     }
 
@@ -89,7 +91,7 @@ public class ClusterAuthenticationTests(ITestOutputHelper output) : TestBase(out
         await AuthenticatedReplicationScenarioAsync(async ctx =>
         {
             var request = Encoding.UTF8.GetBytes(
-                $$"""{"Type":3,"QueueName":"{{ctx.PartitionQueueName}}","SentBefore":"9999-12-31T00:00:00Z"}""");
+                $$"""{"Type":2,"QueueName":"{{ctx.PartitionQueueName}}"}""");
 
             // A fresh frame signed the documented way gets a response
             var fresh = await SendRawFrameAsync(ctx, Sign(Secret, request, DateTimeOffset.UtcNow));

@@ -99,14 +99,13 @@ public sealed class ClusterConfiguration
     public TimeSpan ReplicaTrimInterval { get; set; } = TimeSpan.FromMinutes(1);
 
     /// <summary>
-    /// Gets or sets the minimum age (by <see cref="Message.SentAt"/>) of a replica copy before it can be trimmed.
+    /// Gets or sets how long after a message was consumed its replica copy can be trimmed.
     /// </summary>
     /// <remarks>
-    /// A write forwarded by a non-primary node can reach the replica before the primary. The grace
-    /// period keeps such copies until the primary has stored them, so set it above the longest
-    /// expected forwarding delay.
+    /// A replica copy that is still on its way when the message is consumed would arrive after the
+    /// trim and stay on the replica. The grace period lets replication and partition copies finish first.
     /// </remarks>
-    public TimeSpan ReplicaTrimGracePeriod { get; set; } = TimeSpan.FromMinutes(5);
+    public TimeSpan ReplicaTrimGracePeriod { get; set; } = TimeSpan.FromMinutes(1);
 
     /// <summary>
     /// The minimum length of <see cref="SharedSecret"/>.
