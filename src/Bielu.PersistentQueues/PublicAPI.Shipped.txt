@@ -451,3 +451,4 @@ virtual Bielu.PersistentQueues.MessageId.Equals(Bielu.PersistentQueues.MessageId
 virtual Bielu.PersistentQueues.MessageId.PrintMembers(System.Text.StringBuilder! builder) -> bool
 ~override Bielu.PersistentQueues.Storage.StorageUsageInfo.Equals(object obj) -> bool
 ~override Bielu.PersistentQueues.Storage.StorageUsageInfo.ToString() -> string
+Bielu.PersistentQueues.Storage.IMessageStore.GetMessagesAfter(string! queueName, Bielu.PersistentQueues.MessageId? afterMessageId) -> System.Collections.Generic.IEnumerable<Bielu.PersistentQueues.Message>!
