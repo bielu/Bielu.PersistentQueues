@@ -815,9 +815,9 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
                 await TrimReplicasAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
         {
-            // Shutting down
+            // Shutting down. An interrupted trim surfaces as a missing acknowledgment, not only as a cancellation.
         }
     }
 
