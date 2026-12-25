@@ -471,103 +471,199 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
     }
 
     [Fact]
-    public async Task replica_trim_removes_copies_of_messages_no_longer_on_primary()
+    public async Task replica_trim_removes_copies_of_consumed_messages_only()
     {
-        await ClusterScenarioAsync(ctx =>
+        await TrimScenarioAsync(async (ctx, owned, token) =>
         {
-            var partition = ctx.PartitionsWhere(a => a.PrimaryNodeId == ctx.Local.NodeId).First();
-            var partitionQueueName = PartitionConstants.FormatPartitionQueueName(QueueName, partition);
-            var replica = ctx.NodeById(ctx.Assignment.GetAssignment(QueueName, partition)!.ReplicaNodeId);
-            var retained = NewMessage(partitionQueueName);
-            ctx.Queue.Store.StoreIncoming(retained);
-            var consumed = NewMessage(partitionQueueName);
-            ctx.Replication.ReplicaIdsHandler = (queueName, after) =>
-                queueName == partitionQueueName && after == null ? [retained.Id, consumed.Id] : [];
+            // Every owned partition gets one message that is consumed and one that is not.
+            var consumed = new Dictionary<string, MessageId>();
+            foreach (var partition in owned)
+            {
+                ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), partition);
+                var context = await ReceiveOneAsync(ctx, partition, token);
+                context.QueueContext.SuccessfullyReceived();
+                context.QueueContext.CommitChanges();
+                consumed[PartitionQueue(partition)] = context.Message.Id;
+                ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), partition);
+            }
 
-            ctx.Clustered.StartCluster();
+            await WaitUntilAsync(() => consumed.Keys.All(q => ctx.Replication.TrimRequestsSnapshot().Any(r => r.QueueName == q)), token);
 
-            SpinWait.SpinUntil(() => ctx.Replication.TrimRequestsSnapshot().Length > 0, TimeSpan.FromSeconds(4)).ShouldBeTrue();
-            ctx.Clustered.Dispose();
-
-            var trim = ctx.Replication.TrimRequestsSnapshot().First();
-            trim.QueueName.ShouldBe(partitionQueueName);
-            trim.Endpoint.Port.ShouldBe(replica.QueueEndpoint.Port + ctx.Config.GossipPortOffset + 1);
-            trim.MessageIds.ShouldBe([consumed.Id]);
-
-            // Only partitions owned as primary are trimmed, using the configured grace period
-            var owned = ctx.PartitionsWhere(a => a.PrimaryNodeId == ctx.Local.NodeId)
-                .Select(p => PartitionConstants.FormatPartitionQueueName(QueueName, p));
-            var listed = ctx.Replication.ListRequestsSnapshot();
-            listed.Select(r => r.QueueName).Distinct().ShouldBe(owned, ignoreOrder: true);
-            listed.ShouldAllBe(r => r.SentBefore <= DateTime.UtcNow);
-        }, configure: c =>
-        {
-            c.ReplicaTrimInterval = TimeSpan.FromMilliseconds(50);
-            c.ReplicaTrimGracePeriod = TimeSpan.Zero;
+            var trims = ctx.Replication.TrimRequestsSnapshot();
+            trims.ToDictionary(r => r.QueueName, r => r.MessageIds.ShouldHaveSingleItem()).ShouldBe(consumed, ignoreOrder: true);
+            foreach (var trim in trims)
+            {
+                var assignment = ctx.Assignment.GetAssignments(QueueName).Single(a => a.PartitionKey == trim.QueueName);
+                trim.Endpoint.Port.ShouldBe(ctx.NodeById(assignment.ReplicaNodeId).QueueEndpoint.Port + ctx.Config.GossipPortOffset + 1);
+            }
         });
     }
 
     [Fact]
-    public async Task replica_trim_skips_partitions_until_catch_up_sync_completes()
+    public async Task replica_trim_keeps_copies_until_the_consumer_commits()
     {
-        await ClusterScenarioAsync(ctx =>
+        await TrimScenarioAsync(async (ctx, owned, token) =>
         {
-            // The remote node owns every partition, then this node joins and takes over half of them.
-            const string queueName = "payments";
-            ctx.Local.State = NodeState.Draining;
-            ctx.Clustered.CreatePartitionedQueue(queueName, PartitionCount);
-            ctx.Assignment.GetAssignments(queueName).ShouldAllBe(a => a.PrimaryNodeId == ctx.Remotes[0].NodeId);
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), owned[0]);
+            var context = await ReceiveOneAsync(ctx, owned[0], token);
+            context.QueueContext.SuccessfullyReceived();
 
-            var gate = new TaskCompletionSource();
-            ctx.Replication.SyncGate = gate.Task;
-            ctx.Local.State = NodeState.Active;
-            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeJoined, ctx.Local);
-            var taken = ctx.Assignment.GetAssignments(queueName)
-                .Where(a => a.PrimaryNodeId == ctx.Local.NodeId)
-                .Select(a => a.PartitionKey)
-                .ToList();
-            taken.ShouldNotBeEmpty();
+            await DeterministicDelayAsync(200, token);
+            ctx.Replication.TrimRequestsSnapshot().ShouldBeEmpty();
 
-            ctx.Clustered.StartCluster();
-            Thread.Sleep(300);
-            ctx.Replication.ListRequestsSnapshot().Select(r => r.QueueName).ShouldNotContain(q => taken.Contains(q));
+            context.QueueContext.CommitChanges();
+            await WaitForTrimAsync(ctx, context.Message.Id, token);
+        });
+    }
 
-            gate.SetResult();
-            SpinWait.SpinUntil(() => taken.All(q => ctx.Replication.ListRequestsSnapshot().Any(r => r.QueueName == q)),
-                TimeSpan.FromSeconds(4)).ShouldBeTrue();
-            ctx.Clustered.Dispose();
-        }, configure: c => c.ReplicaTrimInterval = TimeSpan.FromMilliseconds(50));
+    [Fact]
+    public async Task replica_trim_waits_for_the_grace_period_after_consumption()
+    {
+        await TrimScenarioAsync(async (ctx, owned, token) =>
+        {
+            // The age of the message itself does not matter, only when it was consumed.
+            var created = NewMessage(QueueName);
+            var old = new Message(created.Id, created.Data, created.Queue, DateTime.UtcNow.AddHours(-1));
+            ctx.Clustered.EnqueueToPartition(old, owned[0]);
+            await ConsumeAsync(ctx, owned[0], token);
+
+            await DeterministicDelayAsync(200, token);
+            ctx.Replication.TrimRequestsSnapshot().ShouldBeEmpty();
+        }, gracePeriod: TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
+    public async Task replica_trim_keeps_copies_of_delayed_messages_until_they_are_consumed()
+    {
+        await TrimScenarioAsync(async (ctx, owned, token) =>
+        {
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), owned[0]);
+            var context = await ReceiveOneAsync(ctx, owned[0], token);
+            context.QueueContext.ReceiveLater(TimeSpan.FromMilliseconds(400));
+            context.QueueContext.CommitChanges();
+            ctx.Queue.Store.GetMessage(PartitionQueue(owned[0]), context.Message.Id).ShouldBeNull();
+
+            await DeterministicDelayAsync(200, token);
+            ctx.Replication.TrimRequestsSnapshot().ShouldBeEmpty();
+
+            (await ConsumeAsync(ctx, owned[0], token)).ShouldBe(context.Message.Id);
+            await WaitForTrimAsync(ctx, context.Message.Id, token);
+        });
+    }
+
+    [Fact]
+    public async Task replica_trim_removes_copies_of_messages_dead_lettered_by_a_delay()
+    {
+        await TrimScenarioAsync(async (ctx, owned, token) =>
+        {
+            var message = Message.Create(data: Encoding.UTF8.GetBytes("payload"), queue: QueueName, maxAttempts: 1);
+            ctx.Clustered.EnqueueToPartition(message, owned[0]);
+            var context = await ReceiveOneAsync(ctx, owned[0], token);
+            context.QueueContext.ReceiveLater(DateTimeOffset.UtcNow.AddMinutes(1));
+            context.QueueContext.CommitChanges();
+
+            await WaitForTrimAsync(ctx, message.Id, token);
+        }, gracePeriod: TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task replica_trim_keeps_copies_of_messages_requeued_from_the_dead_letter_queue()
+    {
+        await TrimScenarioAsync(async (ctx, owned, token) =>
+        {
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), owned[0]);
+            var context = await ReceiveOneAsync(ctx, owned[0], token);
+            context.QueueContext.MoveToDeadLetter();
+            context.QueueContext.CommitChanges();
+            ctx.Clustered.RequeueDeadLetterMessages().ShouldBe(1);
+
+            await DeterministicDelayAsync(800, token);
+            ctx.Replication.TrimRequestsSnapshot().ShouldBeEmpty();
+        }, gracePeriod: TimeSpan.FromMilliseconds(400));
+    }
+
+    [Fact]
+    public async Task replica_trim_tracks_each_message_of_a_batch()
+    {
+        await TrimScenarioAsync(async (ctx, owned, token) =>
+        {
+            var messages = Enumerable.Range(0, 9).Select(_ => NewMessage(QueueName)).ToArray();
+            foreach (var message in messages)
+                ctx.Clustered.EnqueueToPartition(message, owned[0]);
+
+            IBatchQueueContext? batch = null;
+            await foreach (var received in ctx.Clustered.ReceiveBatchFromPartition(QueueName, owned[0], cancellationToken: token))
+            {
+                batch = received;
+                break;
+            }
+
+            batch.ShouldNotBeNull();
+            batch.Messages.Length.ShouldBe(messages.Length);
+            var m = batch.Messages;
+            var delay = TimeSpan.FromMinutes(1);
+            batch.SuccessfullyReceived([m[0]]);
+            batch.SuccessfullyReceived([m[1].Id.MessageIdentifier]);
+            batch.MoveTo("test", [m[2]]);
+            batch.MoveToDeadLetter([m[3]]);
+            batch.MoveToDeadLetter([m[4].Id.MessageIdentifier]);
+            batch.ReceiveLater([m[5]], delay);
+            batch.ReceiveLater([m[6].Id.MessageIdentifier], DateTimeOffset.UtcNow + delay);
+            // Applies to the messages without an outcome yet
+            batch.SuccessfullyReceived();
+            batch.CommitChanges();
+
+            MessageId[] expected = [m[0].Id, m[1].Id, m[2].Id, m[3].Id, m[4].Id, m[7].Id, m[8].Id];
+            await WaitForTrimAsync(ctx, m[8].Id, token);
+            ctx.Replication.TrimRequestsSnapshot().SelectMany(r => r.MessageIds).ShouldBe(expected, ignoreOrder: true);
+        });
+    }
+
+    [Fact]
+    public async Task replica_trim_retries_after_a_missing_acknowledgment_or_an_unexpected_error()
+    {
+        await TrimScenarioAsync(async (ctx, owned, token) =>
+        {
+            var attempts = 0;
+            ctx.Replication.TrimHandler = () => Interlocked.Increment(ref attempts) switch
+            {
+                1 => Task.FromResult(false),
+                2 => throw new InvalidOperationException("unexpected"),
+                _ => Task.FromResult(true)
+            };
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), owned[0]);
+            var id = await ConsumeAsync(ctx, owned[0], token);
+
+            await WaitUntilAsync(() => Volatile.Read(ref attempts) >= 3, token);
+            await DeterministicDelayAsync(200, token);
+
+            // Acknowledged on the third attempt, so it is not sent again
+            ctx.Replication.TrimRequestsSnapshot().Length.ShouldBe(3);
+            ctx.Replication.TrimRequestsSnapshot().ShouldAllBe(r => r.MessageIds.Single() == id);
+        });
     }
 
     [Fact]
     public async Task replica_trim_is_disabled_with_zero_interval()
     {
-        await ClusterScenarioAsync(ctx =>
+        await TrimScenarioAsync(async (ctx, owned, token) =>
         {
-            ctx.Clustered.StartCluster();
-            Thread.Sleep(200);
-            ctx.Clustered.Dispose();
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), owned[0]);
+            await ConsumeAsync(ctx, owned[0], token);
 
-            ctx.Replication.ListRequestsSnapshot().ShouldBeEmpty();
-        }, configure: c => c.ReplicaTrimInterval = TimeSpan.Zero);
+            await DeterministicDelayAsync(200, token);
+            ctx.Replication.TrimRequestsSnapshot().ShouldBeEmpty();
+        }, interval: TimeSpan.Zero);
     }
 
     [Fact]
-    public async Task replication_protocol_lists_and_trims_replica_messages()
+    public async Task replication_protocol_trims_only_the_requested_messages()
     {
         await ReplicationScenarioAsync(async (store, primary, replicaEndpoint, token) =>
         {
-            var partitionQueueName = PartitionConstants.FormatPartitionQueueName(QueueName, 0);
+            var partitionQueueName = PartitionQueue(0);
             var messages = Enumerable.Range(0, 3).Select(_ => NewMessage(partitionQueueName)).ToList();
             store.StoreIncoming(messages);
-
-            var listed = await primary.ListReplicaMessageIdsAsync(replicaEndpoint, partitionQueueName,
-                DateTime.UtcNow.AddMinutes(1), afterMessageId: null, token);
-            listed.ShouldBe(messages.Select(m => m.Id), ignoreOrder: true);
-
-            // Messages inside the grace period are not listed
-            (await primary.ListReplicaMessageIdsAsync(replicaEndpoint, partitionQueueName,
-                DateTime.UtcNow.AddMinutes(-1), afterMessageId: null, token)).ShouldBeEmpty();
 
             var unknown = MessageId.GenerateRandom();
             (await primary.TrimReplicaAsync(replicaEndpoint, partitionQueueName, [messages[0].Id, unknown], token)).ShouldBeTrue();
@@ -578,40 +674,13 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
     }
 
     [Fact]
-    public async Task replication_protocol_pages_replica_message_ids()
-    {
-        await ReplicationScenarioAsync(async (store, primary, replicaEndpoint, token) =>
-        {
-            var partitionQueueName = PartitionConstants.FormatPartitionQueueName(QueueName, 0);
-            var messages = Enumerable.Range(0, 40).Select(_ => NewMessage(partitionQueueName)).ToList();
-            store.StoreIncoming(messages);
-
-            var listed = new List<MessageId>();
-            var pageCount = 0;
-            MessageId? cursor = null;
-            while (true)
-            {
-                var page = await primary.ListReplicaMessageIdsAsync(replicaEndpoint, partitionQueueName, DateTime.MaxValue, cursor, token);
-                if (page.Count == 0) break;
-                pageCount++;
-                listed.AddRange(page);
-                cursor = page[^1];
-            }
-
-            pageCount.ShouldBeGreaterThan(1);
-            listed.ShouldBe(messages.Select(m => m.Id), ignoreOrder: true);
-        }, maxPayloadBytes: 2048);
-    }
-
-    [Fact]
-    public async Task replication_protocol_rejects_list_and_trim_outside_partition_queues()
+    public async Task replication_protocol_rejects_trim_outside_partition_queues()
     {
         await ReplicationScenarioAsync(async (store, primary, replicaEndpoint, token) =>
         {
             var message = NewMessage(QueueName);
             store.StoreIncoming(message);
 
-            (await primary.ListReplicaMessageIdsAsync(replicaEndpoint, QueueName, DateTime.MaxValue, null, token)).ShouldBeEmpty();
             (await primary.TrimReplicaAsync(replicaEndpoint, QueueName, [message.Id], token)).ShouldBeFalse();
 
             store.PersistedIncoming(QueueName).ShouldHaveSingleItem().Id.ShouldBe(message.Id);
@@ -619,17 +688,59 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
     }
 
     [Fact]
-    public async Task replication_protocol_list_throws_and_trim_fails_when_replica_is_unreachable()
+    public async Task replication_protocol_trim_fails_when_replica_is_unreachable()
     {
         await ReplicationScenarioAsync(async (_, primary, _, token) =>
         {
             var unreachable = new IPEndPoint(IPAddress.Loopback, GetFreePort());
-            var partitionQueueName = PartitionConstants.FormatPartitionQueueName(QueueName, 0);
-
-            await Should.ThrowAsync<ClusterReplicationException>(() =>
-                primary.ListReplicaMessageIdsAsync(unreachable, partitionQueueName, DateTime.MaxValue, null, token));
-            (await primary.TrimReplicaAsync(unreachable, partitionQueueName, [MessageId.GenerateRandom()], token)).ShouldBeFalse();
+            (await primary.TrimReplicaAsync(unreachable, PartitionQueue(0), [MessageId.GenerateRandom()], token)).ShouldBeFalse();
         });
+    }
+
+    private static string PartitionQueue(int partition) => PartitionConstants.FormatPartitionQueueName(QueueName, partition);
+
+    private Task TrimScenarioAsync(Func<ClusterScenario, int[], CancellationToken, Task> scenario,
+        TimeSpan? interval = null, TimeSpan? gracePeriod = null) =>
+        ClusterScenarioAsync(async (ctx, token) =>
+        {
+            ctx.Clustered.StartCluster();
+            try
+            {
+                await scenario(ctx, ctx.PartitionsWhere(a => a.PrimaryNodeId == ctx.Local.NodeId), token);
+            }
+            finally
+            {
+                // Stops the trim loop before the store goes away
+                await ctx.Clustered.DisposeAsync();
+            }
+        }, configure: c =>
+        {
+            c.ReplicaTrimInterval = interval ?? TimeSpan.FromMilliseconds(50);
+            c.ReplicaTrimGracePeriod = gracePeriod ?? TimeSpan.Zero;
+        });
+
+    private static async Task<IMessageContext> ReceiveOneAsync(ClusterScenario ctx, int partition, CancellationToken token)
+    {
+        await foreach (var context in ctx.Clustered.ReceiveFromPartition(QueueName, partition, 20, token))
+            return context;
+        throw new InvalidOperationException("No message received.");
+    }
+
+    private static async Task<MessageId> ConsumeAsync(ClusterScenario ctx, int partition, CancellationToken token)
+    {
+        var context = await ReceiveOneAsync(ctx, partition, token);
+        context.QueueContext.SuccessfullyReceived();
+        context.QueueContext.CommitChanges();
+        return context.Message.Id;
+    }
+
+    private static Task WaitForTrimAsync(ClusterScenario ctx, MessageId id, CancellationToken token) =>
+        WaitUntilAsync(() => ctx.Replication.TrimRequestsSnapshot().Any(r => r.MessageIds.Contains(id)), token);
+
+    private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken token)
+    {
+        while (!condition())
+            await DeterministicDelayAsync(20, token);
     }
 
     private async Task ReplicationScenarioAsync(
@@ -664,10 +775,18 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private async Task ClusterScenarioAsync(Action<ClusterScenario> scenario, int nodeCount = 2,
+    private Task ClusterScenarioAsync(Action<ClusterScenario> scenario, int nodeCount = 2,
+        Action<ClusterConfiguration>? configure = null) =>
+        ClusterScenarioAsync((ctx, _) =>
+        {
+            scenario(ctx);
+            return Task.CompletedTask;
+        }, nodeCount, configure);
+
+    private async Task ClusterScenarioAsync(Func<ClusterScenario, CancellationToken, Task> scenario, int nodeCount = 2,
         Action<ClusterConfiguration>? configure = null)
     {
-        await QueueScenarioAsync((queue, _) =>
+        await QueueScenarioAsync(config => config.WithDeadLetterQueue(), async (queue, token) =>
         {
             var partitioned = new PartitionedQueue(queue, new HashPartitionStrategy());
             var local = NewNode(5000);
@@ -683,8 +802,7 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
                 new RecordingLogger<ClusteredPartitionedQueueDecorator>(OutputWriter, LogLevel.Information));
             clustered.CreatePartitionedQueue(QueueName, PartitionCount);
 
-            scenario(new ClusterScenario(queue, partitioned, clustered, assignment, replication, coordinator, config, local, remotes));
-            return Task.CompletedTask;
+            await scenario(new ClusterScenario(queue, partitioned, clustered, assignment, replication, coordinator, config, local, remotes), token);
         }, TimeSpan.FromSeconds(5));
     }
 
@@ -759,9 +877,7 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         public List<(IPEndPoint Endpoint, string QueueName, IReadOnlyList<Message> Messages, long Epoch)> Calls { get; } = [];
         public List<(IPEndPoint Endpoint, string QueueName, MessageId? AfterMessageId)> SyncRequests { get; } = [];
         public Func<string, MessageId?, IReadOnlyList<Message>>? SyncHandler { get; set; }
-        public Task? SyncGate { get; set; }
-        public Func<string, MessageId?, IReadOnlyList<MessageId>>? ReplicaIdsHandler { get; set; }
-        private readonly List<(IPEndPoint Endpoint, string QueueName, DateTime SentBefore, MessageId? AfterMessageId)> _listRequests = [];
+        public Func<Task<bool>>? TrimHandler { get; set; }
         private readonly List<(IPEndPoint Endpoint, string QueueName, IReadOnlyList<MessageId> MessageIds)> _trimRequests = [];
         public bool Acknowledge { get; set; } = true;
         public int ListenCalls { get; private set; }
@@ -779,8 +895,6 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         {
             lock (SyncRequests)
                 SyncRequests.Add((sourceEndpoint, queueName, afterMessageId));
-            if (SyncGate != null)
-                return SyncGate.ContinueWith(_ => SyncHandler?.Invoke(queueName, afterMessageId) ?? [], TaskScheduler.Default);
             try
             {
                 return Task.FromResult(SyncHandler?.Invoke(queueName, afterMessageId) ?? []);
@@ -791,26 +905,12 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
             }
         }
 
-        public Task<IReadOnlyList<MessageId>> ListReplicaMessageIdsAsync(IPEndPoint replicaEndpoint, string queueName,
-            DateTime sentBefore, MessageId? afterMessageId, CancellationToken cancellationToken = default)
-        {
-            lock (_listRequests)
-                _listRequests.Add((replicaEndpoint, queueName, sentBefore, afterMessageId));
-            return Task.FromResult(ReplicaIdsHandler?.Invoke(queueName, afterMessageId) ?? []);
-        }
-
         public Task<bool> TrimReplicaAsync(IPEndPoint replicaEndpoint, string queueName, IReadOnlyList<MessageId> messageIds,
             CancellationToken cancellationToken = default)
         {
             lock (_trimRequests)
                 _trimRequests.Add((replicaEndpoint, queueName, messageIds));
-            return Task.FromResult(true);
-        }
-
-        public (IPEndPoint Endpoint, string QueueName, DateTime SentBefore, MessageId? AfterMessageId)[] ListRequestsSnapshot()
-        {
-            lock (_listRequests)
-                return [.. _listRequests];
+            return TrimHandler?.Invoke() ?? Task.FromResult(true);
         }
 
         public (IPEndPoint Endpoint, string QueueName, IReadOnlyList<MessageId> MessageIds)[] TrimRequestsSnapshot()

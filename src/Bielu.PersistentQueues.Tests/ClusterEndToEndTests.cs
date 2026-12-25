@@ -72,6 +72,35 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
         await WaitUntilAsync(() => third.OwnedCount == 2 && third.Holds(partition, message.Id));
     }
 
+    [Fact]
+    public async Task replica_trim_removes_consumed_copies_and_keeps_writes_the_primary_never_received()
+    {
+        await using var primary = StartNode(LowNodeId);
+        await using var replica = StartNode(HighNodeId, primary.GossipEndpoint);
+        await WaitUntilAsync(() => primary.OwnedCount == 1 && replica.OwnedCount == 1);
+        const int partition = 0;
+        var consumed = NewMessage(QueueName);
+        primary.Queue.EnqueueToPartition(consumed, partition);
+        await WaitUntilAsync(() => replica.Holds(partition, consumed.Id));
+
+        // A write that reached the replica node but never the primary, as after a network split
+        var stranded = NewMessage(PartitionConstants.FormatPartitionQueueName(QueueName, partition));
+        replica.Queue.Store.StoreIncoming(stranded);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await foreach (var context in primary.Queue.ReceiveFromPartition(QueueName, partition, cancellationToken: timeout.Token))
+        {
+            context.Message.Id.ShouldBe(consumed.Id);
+            context.QueueContext.SuccessfullyReceived();
+            context.QueueContext.CommitChanges();
+            break;
+        }
+
+        await WaitUntilAsync(() => !replica.Holds(partition, consumed.Id));
+        await DeterministicDelayAsync(500, timeout.Token);
+        replica.Holds(partition, stranded.Id).ShouldBeTrue("the only copy of the message was deleted");
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -91,7 +120,9 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
         {
             NodeId = nodeId,
             ReplicationFactor = replicationFactor,
-            HeartbeatInterval = TimeSpan.FromMilliseconds(200)
+            HeartbeatInterval = TimeSpan.FromMilliseconds(200),
+            ReplicaTrimInterval = TimeSpan.FromMilliseconds(100),
+            ReplicaTrimGracePeriod = TimeSpan.FromMilliseconds(100)
         };
         config.SeedNodes.AddRange(seeds);
 
