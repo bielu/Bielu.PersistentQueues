@@ -143,6 +143,12 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
         if (Interlocked.Exchange(ref _clusterStarted, 1) == 1)
             return;
 
+        if (string.IsNullOrEmpty(_config.SharedSecret))
+        {
+            _logger.LogWarning("Cluster peers are not authenticated because {Setting} is not set. Any host that can reach the " +
+                "gossip or replication port can read, add and delete partition messages", nameof(ClusterConfiguration.SharedSecret));
+        }
+
         InitializeAssignments();
 
         // Both calls bind their listener synchronously before the first await, so a port

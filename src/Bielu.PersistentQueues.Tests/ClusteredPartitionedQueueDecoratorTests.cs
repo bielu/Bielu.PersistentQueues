@@ -657,20 +657,31 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
     }
 
     [Fact]
-    public async Task replication_protocol_trims_only_the_requested_messages()
+    public async Task replication_protocol_without_an_ownership_view_refuses_trims()
     {
         await ReplicationScenarioAsync(async (store, primary, replicaEndpoint, token) =>
         {
-            var partitionQueueName = PartitionQueue(0);
-            var messages = Enumerable.Range(0, 3).Select(_ => NewMessage(partitionQueueName)).ToList();
-            store.StoreIncoming(messages);
+            var message = NewMessage(PartitionQueue(0));
+            store.StoreIncoming(message);
 
-            var unknown = MessageId.GenerateRandom();
-            (await primary.TrimReplicaAsync(replicaEndpoint, partitionQueueName, [messages[0].Id, unknown], token)).ShouldBeTrue();
+            (await primary.TrimReplicaAsync(replicaEndpoint, PartitionQueue(0), [message.Id], token)).ShouldBeFalse();
 
-            store.PersistedIncoming(partitionQueueName).Select(m => m.Id)
-                .ShouldBe([messages[1].Id, messages[2].Id], ignoreOrder: true);
+            store.PersistedIncoming(PartitionQueue(0)).ShouldHaveSingleItem().Id.ShouldBe(message.Id);
         });
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("a-secret-for-this-cluster", false)]
+    public async Task start_cluster_warns_when_peers_are_not_authenticated(string? secret, bool expectWarning)
+    {
+        await ClusterScenarioAsync(ctx =>
+        {
+            ctx.Clustered.StartCluster();
+
+            ctx.Logger.ErrorMessages.Any(m => m.Contains(nameof(ClusterConfiguration.SharedSecret))).ShouldBe(expectWarning);
+            ctx.Clustered.Dispose();
+        }, configure: c => c.SharedSecret = secret);
     }
 
     [Fact]
@@ -798,11 +809,11 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
                 new RecordingLogger<PartitionAssignmentTable>(OutputWriter, LogLevel.Information), config.ReplicationFactor);
             var replication = new RecordingReplicationProtocol();
 
-            var clustered = new ClusteredPartitionedQueueDecorator(partitioned, coordinator, assignment, replication, config,
-                new RecordingLogger<ClusteredPartitionedQueueDecorator>(OutputWriter, LogLevel.Information));
+            var logger = new RecordingLogger<ClusteredPartitionedQueueDecorator>(OutputWriter, LogLevel.Information);
+            var clustered = new ClusteredPartitionedQueueDecorator(partitioned, coordinator, assignment, replication, config, logger);
             clustered.CreatePartitionedQueue(QueueName, PartitionCount);
 
-            await scenario(new ClusterScenario(queue, partitioned, clustered, assignment, replication, coordinator, config, local, remotes), token);
+            await scenario(new ClusterScenario(queue, partitioned, clustered, assignment, replication, coordinator, config, local, remotes, logger), token);
         }, TimeSpan.FromSeconds(5));
     }
 
@@ -823,7 +834,8 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         FakeClusterCoordinator Coordinator,
         ClusterConfiguration Config,
         NodeInfo Local,
-        List<NodeInfo> Remotes)
+        List<NodeInfo> Remotes,
+        RecordingLogger Logger)
     {
         public NodeInfo NodeById(Guid nodeId) => Coordinator.GetMembers().Single(n => n.NodeId == nodeId);
 

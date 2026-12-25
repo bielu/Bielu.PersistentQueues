@@ -127,6 +127,10 @@ public sealed class ClusterConfiguration
     /// Use a random value of at least <see cref="MinSharedSecretLength"/> characters (for example
     /// 32 random bytes, base64-encoded). Traffic is authenticated but not encrypted.
     /// </para>
+    /// <para>
+    /// Nodes with different secrets, or with and without one, ignore each other and act as separate
+    /// clusters. Stop all nodes before setting, changing or removing the secret.
+    /// </para>
     /// </remarks>
     public string? SharedSecret { get; set; }
 

@@ -826,6 +826,8 @@ Addresses: the listeners bind to the queue endpoint address, and peers are told 
 
 > **Security:** set `SharedSecret` (at least 16 characters; for example 32 random bytes, base64-encoded) to the same value on every node. Every gossip message and replication request and response is then signed with HMAC-SHA256 over the secret and a timestamp. Frames that are unsigned, signed with another secret, or more than five minutes off the receiver's clock are dropped, so node clocks must be roughly in sync. Without a secret, peers are not authenticated. Traffic is authenticated but not encrypted, and the one-byte replication acknowledgments are not signed, so still expose these ports only to other cluster nodes (private network or firewall rules). Payloads are capped by `MaxPayloadBytes`, connections time out, and the replication listener only accepts requests for partition sub-queues.
 >
+> **Setting or changing the secret:** stop every node, set the same secret on all of them, then start them again. Do not do this as a rolling restart. Nodes with different secrets, or with and without one, ignore each other, so each group would act as its own cluster: both would own every partition, deliver the same messages, and accept writes the other group never sees. When `SharedSecret` is not set, for example because of a mistyped configuration key, the node logs a warning at startup.
+>
 > A replica accepts a trim only from the node its own assignment lists as the partition's primary. A stale primary therefore cannot delete replica copies; its trim is refused and retried once the views agree.
 
 **Current limitations**

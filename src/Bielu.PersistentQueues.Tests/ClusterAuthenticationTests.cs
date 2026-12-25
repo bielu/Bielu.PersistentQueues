@@ -79,9 +79,13 @@ public class ClusterAuthenticationTests(ITestOutputHelper output) : TestBase(out
             var self = ctx.Client(Secret, ctx.ReplicaNodeId);
             (await self.TrimReplicaAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, [message.Id], ctx.Token)).ShouldBeFalse();
 
+            // The primary can, and only the requested messages are removed
+            var retained = NewMessage(ctx.PartitionQueueName);
+            ctx.Store.StoreIncoming(retained);
             var primary = ctx.Client(Secret, ctx.PrimaryNodeId);
-            (await primary.TrimReplicaAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, [message.Id], ctx.Token)).ShouldBeTrue();
-            ctx.Store.PersistedIncoming(ctx.PartitionQueueName).ShouldBeEmpty();
+            (await primary.TrimReplicaAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName,
+                [message.Id, MessageId.GenerateRandom()], ctx.Token)).ShouldBeTrue();
+            ctx.Store.PersistedIncoming(ctx.PartitionQueueName).ShouldHaveSingleItem().Id.ShouldBe(retained.Id);
         });
     }
 

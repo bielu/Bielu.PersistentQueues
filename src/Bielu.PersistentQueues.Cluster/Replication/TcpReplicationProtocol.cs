@@ -54,7 +54,8 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     /// <param name="logger">The logger instance.</param>
     /// <param name="maxPayloadBytes">The maximum size of a single request or response frame.</param>
     /// <remarks>
-    /// The listener does not authenticate peers and only accepts writes, reads and trims for
+    /// The listener does not authenticate peers and refuses trims, because it has no view of ownership
+    /// to check the sender against. It only accepts writes and reads for
     /// partition sub-queues. Expose the replication port only to other cluster nodes.
     /// </remarks>
     public TcpReplicationProtocol(IMessageStore store, IPEndPoint replicationEndpoint, ILogger<TcpReplicationProtocol> logger,
@@ -421,11 +422,8 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
 
     private bool IsTrimFromCurrentPrimary(string partitionQueueName, Guid senderNodeId)
     {
-        // Without an ownership view (the unauthenticated constructor) trims are not fenced.
-        if (_assignment == null)
-            return true;
-
-        if (!PartitionConstants.TryParsePartitionQueueName(partitionQueueName, out var queueName, out var partition))
+        // Without an ownership view (the unauthenticated constructor) the sender cannot be checked.
+        if (_assignment == null || !PartitionConstants.TryParsePartitionQueueName(partitionQueueName, out var queueName, out var partition))
             return false;
 
         var current = _assignment.GetAssignment(queueName, partition);
