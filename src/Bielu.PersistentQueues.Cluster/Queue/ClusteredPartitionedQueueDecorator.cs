@@ -599,8 +599,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
             // leaves its replica copy behind.
             var cleared = Store.PersistedIncoming(DeadLetterConstants.QueueName).ToList();
             var count = _innerPartitionedQueue.ClearDeadLetterQueue();
-            foreach (var message in cleared)
-                RecordConsumed(message);
+            Confirm(Reserve(cleared));
             return count;
         }
     }
@@ -782,33 +781,48 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
     private static bool IsTracked(string queueName) =>
         PartitionQueueName.IsValid(queueName) || DeadLetterConstants.IsDeadLetterQueue(queueName);
 
-    void IConsumptionObserver.OnCommitting(IReadOnlyList<Message> consumed, IReadOnlyList<Message> retained)
+    IReadOnlyList<ConsumptionReservation> IConsumptionObserver.OnCommitting(IReadOnlyList<Message> consumed,
+        IReadOnlyList<Message> retained)
     {
-        foreach (var message in consumed)
-            RecordConsumed(message);
-        Forget(retained);
-    }
-
-    void IConsumptionObserver.OnCommitFailed(IReadOnlyList<Message> consumed) => Forget(consumed);
-
-    private void Forget(IReadOnlyList<Message> messages)
-    {
-        foreach (var message in messages)
+        foreach (var message in retained)
         {
             if (GetSourcePartition(message) is { } partitionQueueName)
                 _consumedMessages.Forget(partitionQueueName, [message.Id]);
         }
+
+        return Reserve(consumed);
     }
 
-    private void RecordConsumed(Message message)
-    {
-        if (GetSourcePartition(message) is not { } partitionQueueName)
-            return;
+    void IConsumptionObserver.OnCommitted(IReadOnlyList<ConsumptionReservation> reservations) => Confirm(reservations);
 
-        if (!_consumedMessages.Record(partitionQueueName, message.Id) && Interlocked.Exchange(ref _consumedLogOverflowed, 1) == 0)
+    void IConsumptionObserver.OnCommitFailed(IReadOnlyList<ConsumptionReservation> reservations)
+    {
+        foreach (var reservation in reservations)
+            _consumedMessages.Cancel(reservation);
+    }
+
+    private List<ConsumptionReservation> Reserve(IReadOnlyList<Message> messages)
+    {
+        var reservations = new List<ConsumptionReservation>(messages.Count);
+        foreach (var message in messages)
         {
-            _logger.LogWarning("Messages of {Partition} are consumed faster than their replica copies are trimmed, or its " +
-                "replica is unavailable. The oldest copies stay on the replica and can be redelivered after a failover", partitionQueueName);
+            if (GetSourcePartition(message) is { } partitionQueueName)
+                reservations.Add(_consumedMessages.Reserve(partitionQueueName, message.Id));
+        }
+
+        return reservations;
+    }
+
+    private void Confirm(IReadOnlyList<ConsumptionReservation> reservations)
+    {
+        foreach (var reservation in reservations)
+        {
+            if (!_consumedMessages.Confirm(reservation) && Interlocked.Exchange(ref _consumedLogOverflowed, 1) == 0)
+            {
+                _logger.LogWarning("Messages of {Partition} are consumed faster than their replica copies are trimmed, or its " +
+                    "replica is unavailable. The oldest copies stay on the replica and can be redelivered after a failover",
+                    reservation.PartitionQueueName);
+            }
         }
     }
 
