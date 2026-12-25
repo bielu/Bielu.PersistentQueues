@@ -39,6 +39,7 @@ public sealed class GossipClusterCoordinator : IClusterCoordinator
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<Guid, NodeInfo> _members = new();
     private readonly IPEndPoint _gossipBindEndpoint;
+    private readonly ClusterAuthenticator _authenticator;
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _heartbeatTask;
@@ -67,6 +68,7 @@ public sealed class GossipClusterCoordinator : IClusterCoordinator
         var gossipPort = queueEndpoint.Port + config.GossipPortOffset;
         var advertisedAddress = config.ResolveAdvertisedAddress(queueEndpoint.Address);
         _gossipBindEndpoint = new IPEndPoint(queueEndpoint.Address, gossipPort);
+        _authenticator = new ClusterAuthenticator(config.SharedSecret);
 
         LocalNode = new NodeInfo
         {
@@ -183,15 +185,17 @@ public sealed class GossipClusterCoordinator : IClusterCoordinator
             await using var stream = new NetworkStream(socket, ownsSocket: true);
             using var buffer = new MemoryStream();
             var chunk = new byte[8192];
+            var maxFrameBytes = _authenticator.GetMaxFrameBytes(_config.MaxPayloadBytes);
             int read;
             while ((read = await stream.ReadAsync(chunk, timeoutCts.Token).ConfigureAwait(false)) > 0)
             {
-                if (buffer.Length + read > _config.MaxPayloadBytes)
-                    throw new InvalidDataException($"Gossip payload exceeds {_config.MaxPayloadBytes} bytes.");
+                if (buffer.Length + read > maxFrameBytes)
+                    throw new InvalidDataException($"Gossip frame exceeds {maxFrameBytes} bytes.");
                 buffer.Write(chunk, 0, read);
             }
 
-            var gossipData = JsonSerializer.Deserialize<GossipMessage>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
+            var payload = _authenticator.Open(ClusterChannel.Gossip, buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
+            var gossipData = JsonSerializer.Deserialize<GossipMessage>(payload.Span);
 
             if (gossipData?.Members != null)
             {
@@ -242,7 +246,7 @@ public sealed class GossipClusterCoordinator : IClusterCoordinator
         };
 
         var json = JsonSerializer.Serialize(gossipMessage);
-        var bytes = Encoding.UTF8.GetBytes(json);
+        var bytes = _authenticator.Seal(ClusterChannel.Gossip, Encoding.UTF8.GetBytes(json));
         await stream.WriteAsync(bytes, timeoutCts.Token).ConfigureAwait(false);
     }
 

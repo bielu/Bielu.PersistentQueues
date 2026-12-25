@@ -804,6 +804,7 @@ services.AddPersistentQueues(builder =>
                cluster.ReplicationMode = ReplicationMode.Synchronous;
                cluster.AdvertisedAddress = IPAddress.Parse("10.0.0.2"); // this node's address as peers see it
                cluster.SeedNodes.Add(new IPEndPoint(IPAddress.Parse("10.0.0.1"), 5001));
+               cluster.SharedSecret = configuration["Cluster:SharedSecret"]; // same on every node
            });
 });
 ```
@@ -823,12 +824,16 @@ Ports: gossip listens on the queue port + `GossipPortOffset` (default `1`), and 
 
 Addresses: the listeners bind to the queue endpoint address, and peers are told to connect to `AdvertisedAddress` (the queue endpoint address when it is not set). `AutomaticEndpoint()` listens on loopback, which only works for nodes on the same machine, so set `AdvertisedAddress` (and a queue endpoint that is reachable from other hosts) for a real cluster. Cluster traffic is IPv4 only; an IPv6 or wildcard (`0.0.0.0`) advertised address is rejected at startup.
 
-> **Security:** the gossip and replication listeners do not authenticate peers. Only expose these ports to other cluster nodes (private network or firewall rules). Payloads are capped by `MaxPayloadBytes`, connections time out, and the replication listener only accepts reads, writes and trims for partition sub-queues. Any host that can reach the replication port can therefore read, add and delete partition messages.
+> **Security:** set `SharedSecret` (at least 16 characters; for example 32 random bytes, base64-encoded) to the same value on every node. Every gossip message and replication request and response is then signed with HMAC-SHA256 over the secret and a timestamp. Frames that are unsigned, signed with another secret, or more than five minutes off the receiver's clock are dropped, so node clocks must be roughly in sync. Without a secret, peers are not authenticated. Traffic is authenticated but not encrypted, and the one-byte replication acknowledgments are not signed, so still expose these ports only to other cluster nodes (private network or firewall rules). Payloads are capped by `MaxPayloadBytes`, connections time out, and the replication listener only accepts requests for partition sub-queues.
+>
+> **Setting or changing the secret:** stop every node, set the same secret on all of them, then start them again. Do not do this as a rolling restart. Nodes with different secrets, or with and without one, ignore each other, so each group would act as its own cluster: both would own every partition, deliver the same messages, and accept writes the other group never sees. When `SharedSecret` is not set, for example because of a mistyped configuration key, the node logs a warning at startup.
+>
+> A replica accepts a trim only from the node its own assignment lists as the partition's primary. A stale primary therefore cannot delete replica copies; its trim is refused and retried once the views agree. This guards against mistakes, not against hostile peers: the secret proves that a sender belongs to the cluster, not which node it is, so any host that knows the secret (or any host that reaches the port, without one) can claim to be the primary. Nodes running an earlier beta do not send the information this check needs, so replicas refuse their trims until they are upgraded.
 
 **Current limitations**
 
 - Replication copies enqueued messages only, and trimming is a periodic cleanup, not a guarantee. After a failover, restart or ownership change the new primary can redeliver messages whose copies were not trimmed yet, or all of them when trimming is disabled (at-least-once delivery). Consumers should be idempotent.
-- There is no consensus protocol. Nodes with different membership views (for example while gossip converges) can briefly disagree on ownership. Assignment epochs are tracked per node and are not used to fence stale primaries.
+- There is no consensus protocol. Nodes with different membership views (for example while gossip converges) can briefly disagree on ownership. Assignment epochs are tracked per node and are not used to fence stale primaries; only trims are fenced, by the replica's own view of ownership. A stale primary can still replicate writes, which at worst adds duplicate copies.
 - A node that is cut off from its peers (at startup, before gossip reaches them, or during a network split) treats itself as the primary of every partition and accepts writes. When the views converge, writes for a partition whose primary stays on another node remain on the node that accepted them and are not delivered unless that node becomes primary again. The same applies to writes the previous primary accepts during an ownership change, after the new primary finished copying but before the previous one learned about the change.
 - A node that creates a partitioned queue after it has joined does not copy messages other nodes already hold for that queue. Create queues before the cluster starts, for example with `UsePartitioning(strategy, ("orders", 6))`.
 - An ownership change copies the whole partition from its source node. The copy is transferred in pages bounded by `MaxPayloadBytes` and retried with backoff. If it still fails, an error is logged and the partition is served without the missing messages.

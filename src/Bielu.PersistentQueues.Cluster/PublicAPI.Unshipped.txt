@@ -176,3 +176,7 @@ Bielu.PersistentQueues.Cluster.ClusterConfiguration.ReplicaTrimInterval.get -> S
 Bielu.PersistentQueues.Cluster.ClusterConfiguration.ReplicaTrimInterval.set -> void
 Bielu.PersistentQueues.Cluster.IReplicationProtocol.TrimReplicaAsync(System.Net.IPEndPoint! replicaEndpoint, string! queueName, System.Collections.Generic.IReadOnlyList<Bielu.PersistentQueues.MessageId!>! messageIds, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
 Bielu.PersistentQueues.Cluster.TcpReplicationProtocol.TrimReplicaAsync(System.Net.IPEndPoint! replicaEndpoint, string! queueName, System.Collections.Generic.IReadOnlyList<Bielu.PersistentQueues.MessageId!>! messageIds, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
+const Bielu.PersistentQueues.Cluster.ClusterConfiguration.MinSharedSecretLength = 16 -> int
+Bielu.PersistentQueues.Cluster.ClusterConfiguration.SharedSecret.get -> string?
+Bielu.PersistentQueues.Cluster.ClusterConfiguration.SharedSecret.set -> void
+Bielu.PersistentQueues.Cluster.TcpReplicationProtocol.TcpReplicationProtocol(Bielu.PersistentQueues.Storage.IMessageStore! store, System.Net.IPEndPoint! replicationEndpoint, Bielu.PersistentQueues.Cluster.ClusterConfiguration! config, Bielu.PersistentQueues.Cluster.IPartitionAssignment! assignment, Microsoft.Extensions.Logging.ILogger<Bielu.PersistentQueues.Cluster.TcpReplicationProtocol!>! logger) -> void

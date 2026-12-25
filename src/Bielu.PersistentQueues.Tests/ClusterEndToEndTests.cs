@@ -119,6 +119,7 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
         var config = new ClusterConfiguration
         {
             NodeId = nodeId,
+            SharedSecret = "end-to-end-test-secret",
             ReplicationFactor = replicationFactor,
             HeartbeatInterval = TimeSpan.FromMilliseconds(200),
             ReplicaTrimInterval = TimeSpan.FromMilliseconds(100),
@@ -139,11 +140,11 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
 
         var coordinator = new GossipClusterCoordinator(config, endpoint,
             new RecordingLogger<GossipClusterCoordinator>(OutputWriter, LogLevel.Information));
-        var replication = new TcpReplicationProtocol(queue.Store,
-            new IPEndPoint(endpoint.Address, endpoint.Port + config.GossipPortOffset + 1),
-            new RecordingLogger<TcpReplicationProtocol>(OutputWriter, LogLevel.Information));
         var assignment = new PartitionAssignmentTable(
             new RecordingLogger<PartitionAssignmentTable>(OutputWriter, LogLevel.Information), replicationFactor);
+        var replication = new TcpReplicationProtocol(queue.Store,
+            new IPEndPoint(endpoint.Address, endpoint.Port + config.GossipPortOffset + 1), config, assignment,
+            new RecordingLogger<TcpReplicationProtocol>(OutputWriter, LogLevel.Information));
         var clustered = new ClusteredPartitionedQueueDecorator(partitioned, coordinator, assignment, replication, config,
             new RecordingLogger<ClusteredPartitionedQueueDecorator>(OutputWriter, LogLevel.Information));
         clustered.StartCluster();
