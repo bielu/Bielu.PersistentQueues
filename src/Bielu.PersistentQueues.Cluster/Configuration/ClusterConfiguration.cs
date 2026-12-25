@@ -92,6 +92,25 @@ public sealed class ClusterConfiguration
     public IPAddress? AdvertisedAddress { get; set; }
 
     /// <summary>
+    /// Gets or sets how often a primary removes replica copies of messages it has already consumed.
+    /// Set to <see cref="TimeSpan.Zero"/> to disable trimming.
+    /// </summary>
+    public TimeSpan ReplicaTrimInterval { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Gets or sets how long after a message was consumed its replica copy can be trimmed.
+    /// </summary>
+    /// <remarks>
+    /// A replica copy that is still on its way when the message is consumed would arrive after the
+    /// trim and stay on the replica. The grace period lets replication and partition copies finish first.
+    /// </remarks>
+    public TimeSpan ReplicaTrimGracePeriod { get; set; } = TimeSpan.FromMinutes(1);
+
+    // The range PeriodicTimer supports.
+    private static readonly TimeSpan MinTimerInterval = TimeSpan.FromMilliseconds(1);
+    private static readonly TimeSpan MaxTimerInterval = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
+    /// <summary>
     /// Validates the configuration.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when a setting is outside its supported range.</exception>
@@ -106,6 +125,11 @@ public sealed class ClusterConfiguration
             throw new ArgumentOutOfRangeException(nameof(DeathThreshold), DeathThreshold, "Death threshold must be positive.");
         if (MaxPayloadBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(MaxPayloadBytes), MaxPayloadBytes, "Maximum payload size must be positive.");
+        if (ReplicaTrimInterval != TimeSpan.Zero && (ReplicaTrimInterval < MinTimerInterval || ReplicaTrimInterval > MaxTimerInterval))
+            throw new ArgumentOutOfRangeException(nameof(ReplicaTrimInterval), ReplicaTrimInterval,
+                $"Replica trim interval must be zero (disabled) or between {MinTimerInterval} and {MaxTimerInterval}.");
+        if (ReplicaTrimGracePeriod < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(ReplicaTrimGracePeriod), ReplicaTrimGracePeriod, "Replica trim grace period must not be negative.");
         if (AdvertisedAddress != null)
             ValidateAdvertisedAddress(AdvertisedAddress);
     }

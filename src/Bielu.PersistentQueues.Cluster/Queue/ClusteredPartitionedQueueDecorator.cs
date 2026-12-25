@@ -42,9 +42,12 @@ namespace Bielu.PersistentQueues.Cluster;
 ///   </item>
 /// </list>
 /// </remarks>
-public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsyncDisposable
+public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IConsumptionObserver, IAsyncDisposable
 {
     private const int MaxSyncAttempts = 5;
+    // Keeps a trim request well inside the replica's acknowledgment timeout.
+    private const int MaxTrimBatchSize = 1000;
+    private const int TrimIdOverheadBytes = 128;
     private static readonly TimeSpan SyncRetryBaseDelay = TimeSpan.FromSeconds(1);
 
     private readonly IPartitionedQueue _innerPartitionedQueue;
@@ -56,10 +59,13 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
     private readonly IContentSerializer _contentSerializer;
     private readonly CancellationTokenSource _cts = new();
     private readonly object _reconcileLock = new();
+    private readonly object _deadLetterLock = new();
+    private readonly ConsumedMessageLog _consumedMessages = new();
     // Queues assigned while this node knew no other active node. It may be joining a running
     // cluster, so owning every partition is only a guess until the first peer is discovered.
     // Guarded by _reconcileLock.
     private readonly HashSet<string> _provisionalQueues = new();
+    private int _consumedLogOverflowed;
     private int _clusterStarted;
     private bool _disposed;
 
@@ -150,6 +156,9 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
         ThrowIfFaulted(joining);
         ObserveFaults(joining, "Cluster join");
 
+        if (IsTrimmingEnabled)
+            ObserveFaults(RunReplicaTrimLoopAsync(_cts.Token), "Replica trimming");
+
         _logger.LogInformation("Cluster started. Node {NodeId} listening on {Endpoint}",
             _coordinator.LocalNode.NodeId, _coordinator.LocalNode.QueueEndpoint);
     }
@@ -191,7 +200,8 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
         CancellationToken cancellationToken = default)
     {
         // For non-partitioned receive, delegate directly
-        return _innerPartitionedQueue.Receive(queueName, pollIntervalInMilliseconds, cancellationToken);
+        var received = _innerPartitionedQueue.Receive(queueName, pollIntervalInMilliseconds, cancellationToken);
+        return IsTrimmingEnabled && IsTracked(queueName) ? TrackAsync(received, cancellationToken) : received;
     }
 
     /// <inheritdoc />
@@ -199,9 +209,30 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
         int maxMessages = 0, int batchTimeoutInMilliseconds = 0, int pollIntervalInMilliseconds = 200,
         CancellationToken cancellationToken = default)
     {
-        return _innerPartitionedQueue.ReceiveBatch(queueName, maxMessages, batchTimeoutInMilliseconds,
+        var received = _innerPartitionedQueue.ReceiveBatch(queueName, maxMessages, batchTimeoutInMilliseconds,
             pollIntervalInMilliseconds, cancellationToken);
+        return IsTrimmingEnabled && IsTracked(queueName) ? TrackBatchesAsync(received, cancellationToken) : received;
     }
+
+    private async IAsyncEnumerable<IMessageContext> TrackAsync(IAsyncEnumerable<IMessageContext> received,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await foreach (var ctx in received.WithCancellation(cancellationToken).ConfigureAwait(false))
+            yield return Track(ctx);
+    }
+
+    private async IAsyncEnumerable<IBatchQueueContext> TrackBatchesAsync(IAsyncEnumerable<IBatchQueueContext> received,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await foreach (var batch in received.WithCancellation(cancellationToken).ConfigureAwait(false))
+            yield return Track(batch);
+    }
+
+    private IMessageContext Track(IMessageContext context) =>
+        IsTrimmingEnabled ? new ClusteredMessageContextDecorator(context, this) : context;
+
+    private IBatchQueueContext Track(IBatchQueueContext context) =>
+        IsTrimmingEnabled ? new ClusteredBatchQueueContextDecorator(context, this) : context;
 
     /// <inheritdoc />
     public async IAsyncEnumerable<IMessageContext> ReceiveFromPartition(string queueName, int partition,
@@ -222,7 +253,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
         await foreach (var ctx in _innerPartitionedQueue.ReceiveFromPartition(queueName, partition,
                             pollIntervalInMilliseconds, cancellationToken))
         {
-            yield return ctx;
+            yield return Track(ctx);
         }
     }
 
@@ -243,7 +274,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
         await foreach (var ctx in _innerPartitionedQueue.ReceiveBatchFromPartition(queueName, partition,
                             maxMessages, batchTimeoutInMilliseconds, pollIntervalInMilliseconds, cancellationToken))
         {
-            yield return ctx;
+            yield return Track(ctx);
         }
     }
 
@@ -265,7 +296,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
         await foreach (var ctx in _innerPartitionedQueue.ReceiveFromPartitions(queueName, ownedPartitions,
                             pollIntervalInMilliseconds, cancellationToken))
         {
-            yield return ctx;
+            yield return Track(ctx);
         }
     }
 
@@ -458,6 +489,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
     public void EnablePartitioning(string queueName, int partitionCount)
     {
         _innerPartitionedQueue.EnablePartitioning(queueName, partitionCount);
+        _consumedMessages.ClearQueue(queueName);
         AssignPartitions(queueName, partitionCount);
     }
 
@@ -466,8 +498,11 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
     /// This only affects the local node. Every node in the cluster must run the same
     /// operation while the queue is quiesced.
     /// </remarks>
-    public void DisablePartitioning(string queueName) =>
+    public void DisablePartitioning(string queueName)
+    {
         _innerPartitionedQueue.DisablePartitioning(queueName);
+        _consumedMessages.ClearQueue(queueName);
+    }
 
     /// <inheritdoc />
     /// <remarks>
@@ -477,6 +512,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
     public void Repartition(string queueName, int newPartitionCount)
     {
         _innerPartitionedQueue.Repartition(queueName, newPartitionCount);
+        _consumedMessages.ClearQueue(queueName);
         AssignPartitions(queueName, newPartitionCount);
     }
 
@@ -539,11 +575,28 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
 
     /// <inheritdoc />
     public int RequeueDeadLetterMessages()
-        => _innerPartitionedQueue.RequeueDeadLetterMessages();
+    {
+        // Not while the queue is being cleared, or requeued messages would be recorded as consumed.
+        lock (_deadLetterLock)
+            return _innerPartitionedQueue.RequeueDeadLetterMessages();
+    }
 
     /// <inheritdoc />
     public int ClearDeadLetterQueue()
-        => _innerPartitionedQueue.ClearDeadLetterQueue();
+    {
+        if (!IsTrimmingEnabled)
+            return _innerPartitionedQueue.ClearDeadLetterQueue();
+
+        lock (_deadLetterLock)
+        {
+            // A message added between the two calls is cleared without being recorded, which only
+            // leaves its replica copy behind.
+            var cleared = Store.PersistedIncoming(DeadLetterConstants.QueueName).ToList();
+            var count = _innerPartitionedQueue.ClearDeadLetterQueue();
+            Confirm(Reserve(cleared));
+            return count;
+        }
+    }
 
     // ---- Failover handling ----
 
@@ -712,6 +765,154 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, IAsy
                 await Task.Delay(delay, _cts.Token).ConfigureAwait(false);
             }
         }
+    }
+
+    // ---- Replica trimming ----
+
+    private bool IsTrimmingEnabled => _config.ReplicationFactor > 1 && _config.ReplicaTrimInterval > TimeSpan.Zero;
+
+    // Dead-lettered messages keep their replica copy until they are consumed from the dead letter queue.
+    private static bool IsTracked(string queueName) =>
+        PartitionQueueName.IsValid(queueName) || DeadLetterConstants.IsDeadLetterQueue(queueName);
+
+    IReadOnlyList<ConsumptionReservation> IConsumptionObserver.OnCommitting(IReadOnlyList<Message> consumed,
+        IReadOnlyList<Message> retained)
+    {
+        foreach (var message in retained)
+        {
+            if (GetSourcePartition(message) is { } partitionQueueName)
+                _consumedMessages.Forget(partitionQueueName, [message.Id]);
+        }
+
+        return Reserve(consumed);
+    }
+
+    void IConsumptionObserver.OnCommitted(IReadOnlyList<ConsumptionReservation> reservations) => Confirm(reservations);
+
+    void IConsumptionObserver.OnCommitFailed(IReadOnlyList<ConsumptionReservation> reservations)
+    {
+        foreach (var reservation in reservations)
+            _consumedMessages.Cancel(reservation);
+    }
+
+    private List<ConsumptionReservation> Reserve(IReadOnlyList<Message> messages)
+    {
+        var reservations = new List<ConsumptionReservation>(messages.Count);
+        foreach (var message in messages)
+        {
+            if (GetSourcePartition(message) is { } partitionQueueName)
+                reservations.Add(_consumedMessages.Reserve(partitionQueueName, message.Id));
+        }
+
+        return reservations;
+    }
+
+    private void Confirm(IReadOnlyList<ConsumptionReservation> reservations)
+    {
+        foreach (var reservation in reservations)
+        {
+            if (!_consumedMessages.Confirm(reservation) && Interlocked.Exchange(ref _consumedLogOverflowed, 1) == 0)
+            {
+                _logger.LogWarning("Messages of {Partition} are consumed faster than their replica copies are trimmed, or its " +
+                    "replica is unavailable. The oldest copies stay on the replica and can be redelivered after a failover",
+                    reservation.PartitionQueueName);
+            }
+        }
+    }
+
+    private static string? GetSourcePartition(Message message)
+    {
+        var queueName = message.QueueString;
+        if (queueName != null && DeadLetterConstants.IsDeadLetterQueue(queueName))
+            queueName = message.OriginalQueue;
+        return queueName != null && PartitionQueueName.IsValid(queueName) ? queueName : null;
+    }
+
+    private async Task RunReplicaTrimLoopAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(_config.ReplicaTrimInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+                await TrimReplicasAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            // Shutting down. An interrupted trim surfaces as a missing acknowledgment, not only as a cancellation.
+        }
+    }
+
+    /// <summary>
+    /// Removes the replica copies of messages this node consumed, for every partition it owns as primary.
+    /// </summary>
+    private async Task TrimReplicasAsync(CancellationToken cancellationToken)
+    {
+        foreach (var assignment in GetAllAssignments())
+        {
+            if (assignment.PrimaryNodeId != _coordinator.LocalNode.NodeId)
+            {
+                // The new primary redelivers what was not trimmed in time, and records that itself.
+                _consumedMessages.Clear(assignment.PartitionKey);
+                continue;
+            }
+
+            var replica = FindActiveNode(assignment.ReplicaNodeId, exclude: _coordinator.LocalNode.NodeId);
+            if (replica == null)
+                continue;
+
+            try
+            {
+                await TrimReplicaAsync(assignment.PartitionKey, GetReplicationEndpoint(replica), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Trimming replica of {Partition} failed; retrying on the next cycle", assignment.PartitionKey);
+            }
+        }
+    }
+
+    private List<PartitionReplica> GetAllAssignments()
+    {
+        try
+        {
+            return _innerPartitionedQueue.Queues.SelectMany(_assignment.GetAssignments).ToList();
+        }
+        catch (Exception ex) when (!_cts.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Could not read partition assignments for trimming; retrying on the next cycle");
+            return [];
+        }
+    }
+
+    private async Task TrimReplicaAsync(string partitionQueueName, IPEndPoint replicaEndpoint, CancellationToken cancellationToken)
+    {
+        var batchSize = Math.Clamp(_config.MaxPayloadBytes / 2 / TrimIdOverheadBytes, 1, MaxTrimBatchSize);
+        var trimmed = 0;
+
+        while (true)
+        {
+            var batch = _consumedMessages.GetOldest(partitionQueueName, _config.ReplicaTrimGracePeriod, batchSize);
+            if (batch.Count == 0)
+                break;
+
+            // A message can come back under the same ID when it is moved to another queue and back.
+            // It is live again, so its replica copy has to stay.
+            var gone = batch.Where(id => Store.GetMessage(partitionQueueName, id) == null).ToList();
+            if (gone.Count > 0 &&
+                !await _replication.TrimReplicaAsync(replicaEndpoint, partitionQueueName, gone, cancellationToken).ConfigureAwait(false))
+            {
+                throw new ClusterReplicationException(partitionQueueName,
+                    $"Replica {replicaEndpoint} did not acknowledge trimming {partitionQueueName}.");
+            }
+
+            _consumedMessages.Forget(partitionQueueName, batch);
+            trimmed += gone.Count;
+        }
+
+        Interlocked.Exchange(ref _consumedLogOverflowed, 0);
+        if (trimmed > 0)
+            _logger.LogDebug("Trimmed {Count} consumed messages from the replica of {Partition}", trimmed, partitionQueueName);
     }
 
     // ---- Disposal ----

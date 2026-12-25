@@ -387,6 +387,24 @@ public class ClusterConfigurationTests
         config.NodeId.ShouldNotBe(Guid.Empty);
         config.SeedNodes.ShouldNotBeNull();
         config.SeedNodes.Count.ShouldBe(0);
+        config.ReplicaTrimInterval.ShouldBe(TimeSpan.FromMinutes(1));
+        config.ReplicaTrimGracePeriod.ShouldBe(TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
+    public void validate_rejects_replica_trim_settings_out_of_range()
+    {
+        Should.Throw<ArgumentOutOfRangeException>(new ClusterConfiguration { ReplicaTrimInterval = TimeSpan.FromSeconds(-1) }.Validate)
+            .ParamName.ShouldBe(nameof(ClusterConfiguration.ReplicaTrimInterval));
+        // PeriodicTimer supports 1 ms to about 49 days
+        Should.Throw<ArgumentOutOfRangeException>(new ClusterConfiguration { ReplicaTrimInterval = TimeSpan.FromTicks(1) }.Validate)
+            .ParamName.ShouldBe(nameof(ClusterConfiguration.ReplicaTrimInterval));
+        Should.Throw<ArgumentOutOfRangeException>(new ClusterConfiguration { ReplicaTrimInterval = TimeSpan.FromDays(60) }.Validate)
+            .ParamName.ShouldBe(nameof(ClusterConfiguration.ReplicaTrimInterval));
+        Should.NotThrow(new ClusterConfiguration { ReplicaTrimInterval = TimeSpan.FromMilliseconds(1) }.Validate);
+        Should.Throw<ArgumentOutOfRangeException>(new ClusterConfiguration { ReplicaTrimGracePeriod = TimeSpan.FromSeconds(-1) }.Validate)
+            .ParamName.ShouldBe(nameof(ClusterConfiguration.ReplicaTrimGracePeriod));
+        Should.NotThrow(new ClusterConfiguration { ReplicaTrimInterval = TimeSpan.Zero, ReplicaTrimGracePeriod = TimeSpan.Zero }.Validate);
     }
 
     [Fact]
