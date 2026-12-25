@@ -42,6 +42,17 @@ public class ConsumedMessageLogTests
     }
 
     [Fact]
+    public void record_does_not_drop_live_entries_when_a_message_is_recorded_twice()
+    {
+        var log = new ConsumedMessageLog(capacityPerPartition: 2);
+        var ids = Record(log, Partition, 2);
+
+        log.Record(Partition, ids[1]).ShouldBeTrue();
+
+        log.GetOldest(Partition, TimeSpan.Zero, 10).ShouldBe(ids);
+    }
+
+    [Fact]
     public void forget_removes_entries_until_they_are_recorded_again()
     {
         var log = new ConsumedMessageLog();

@@ -437,7 +437,7 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     }
 
     private static bool IsPartitionQueue(string? queueName) =>
-        queueName != null && PartitionConstants.TryParsePartitionQueueName(queueName, out _, out _);
+        queueName != null && PartitionQueueName.IsValid(queueName);
 
     private static ReplicatedMessage ToReplicatedMessage(Message m) => new()
     {

@@ -70,8 +70,13 @@ internal sealed class ConsumedMessageLog(int capacityPerPartition = ConsumedMess
                 if (_entries.Count <= capacity)
                     return true;
 
+                // Stale entries behind the head must not push out live ones.
+                if (_live.Count < _entries.Count)
+                    RemoveStaleEntries();
+                if (_entries.Count <= capacity)
+                    return true;
+
                 _live.Remove(_entries.Dequeue().Id.MessageIdentifier);
-                RemoveStaleHead();
                 return false;
             }
         }
@@ -108,6 +113,16 @@ internal sealed class ConsumedMessageLog(int capacityPerPartition = ConsumedMess
         {
             while (_entries.TryPeek(out var head) && !IsLive(head.Id, head.Sequence))
                 _entries.Dequeue();
+        }
+
+        private void RemoveStaleEntries()
+        {
+            for (var remaining = _entries.Count; remaining > 0; remaining--)
+            {
+                var entry = _entries.Dequeue();
+                if (IsLive(entry.Id, entry.Sequence))
+                    _entries.Enqueue(entry);
+            }
         }
 
         private bool IsLive(MessageId messageId, long sequence) =>

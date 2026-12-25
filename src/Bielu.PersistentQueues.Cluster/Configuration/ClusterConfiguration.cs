@@ -106,6 +106,10 @@ public sealed class ClusterConfiguration
     /// </remarks>
     public TimeSpan ReplicaTrimGracePeriod { get; set; } = TimeSpan.FromMinutes(1);
 
+    // The range PeriodicTimer supports.
+    private static readonly TimeSpan MinTimerInterval = TimeSpan.FromMilliseconds(1);
+    private static readonly TimeSpan MaxTimerInterval = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
     /// <summary>
     /// Validates the configuration.
     /// </summary>
@@ -121,8 +125,9 @@ public sealed class ClusterConfiguration
             throw new ArgumentOutOfRangeException(nameof(DeathThreshold), DeathThreshold, "Death threshold must be positive.");
         if (MaxPayloadBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(MaxPayloadBytes), MaxPayloadBytes, "Maximum payload size must be positive.");
-        if (ReplicaTrimInterval < TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(ReplicaTrimInterval), ReplicaTrimInterval, "Replica trim interval must not be negative.");
+        if (ReplicaTrimInterval != TimeSpan.Zero && (ReplicaTrimInterval < MinTimerInterval || ReplicaTrimInterval > MaxTimerInterval))
+            throw new ArgumentOutOfRangeException(nameof(ReplicaTrimInterval), ReplicaTrimInterval,
+                $"Replica trim interval must be zero (disabled) or between {MinTimerInterval} and {MaxTimerInterval}.");
         if (ReplicaTrimGracePeriod < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(ReplicaTrimGracePeriod), ReplicaTrimGracePeriod, "Replica trim grace period must not be negative.");
         if (AdvertisedAddress != null)

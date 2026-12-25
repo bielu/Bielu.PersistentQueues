@@ -9,13 +9,13 @@ namespace Bielu.PersistentQueues.Cluster;
 /// </summary>
 internal interface IConsumptionObserver
 {
-    /// <summary>Called before messages are committed as delayed.</summary>
-    void OnDelaying(IReadOnlyList<Message> messages);
+    /// <summary>Called right before the outcome of messages is committed.</summary>
+    /// <param name="consumed">Messages that were processed or moved to another queue.</param>
+    /// <param name="retained">Messages that were delayed or dead-lettered, and can therefore return.</param>
+    void OnCommitting(IReadOnlyList<Message> consumed, IReadOnlyList<Message> retained);
 
-    /// <summary>Called after a commit succeeded.</summary>
-    /// <param name="consumed">Messages that were processed or moved away for good.</param>
-    /// <param name="delayed">Messages that were delayed, or dead-lettered because they ran out of attempts.</param>
-    void OnCommitted(IReadOnlyList<Message> consumed, IReadOnlyList<Message> delayed);
+    /// <summary>Called when that commit failed.</summary>
+    void OnCommitFailed(IReadOnlyList<Message> consumed);
 }
 
 /// <summary>
@@ -26,20 +26,29 @@ internal class ClusteredQueueContextDecorator(IQueueContext inner, IReadOnlyList
 {
     private readonly HashSet<Guid> _handled = [];
     private readonly List<Message> _consumed = [];
-    private readonly List<Message> _delayed = [];
+    private readonly List<Message> _retained = [];
 
     /// <inheritdoc />
     public void CommitChanges()
     {
-        if (_delayed.Count > 0)
-            observer.OnDelaying(_delayed);
+        // Reported before the commit: once it completes, another consumer can bring a message back
+        // and delay it, and a late report would then mark that live message as consumed.
+        var report = _consumed.Count > 0 || _retained.Count > 0;
+        if (report)
+            observer.OnCommitting(_consumed, _retained);
 
-        inner.CommitChanges();
+        try
+        {
+            inner.CommitChanges();
+        }
+        catch when (report)
+        {
+            observer.OnCommitFailed(_consumed);
+            throw;
+        }
 
-        if (_consumed.Count > 0 || _delayed.Count > 0)
-            observer.OnCommitted(_consumed, _delayed);
         _consumed.Clear();
-        _delayed.Clear();
+        _retained.Clear();
     }
 
     /// <inheritdoc />
@@ -53,28 +62,28 @@ internal class ClusteredQueueContextDecorator(IQueueContext inner, IReadOnlyList
     public void MoveTo(string queueName)
     {
         inner.MoveTo(queueName);
-        Track(messages, _consumed);
+        TrackMoved(messages);
     }
 
     /// <inheritdoc cref="IQueueContext.MoveToDeadLetter" />
     public void MoveToDeadLetter()
     {
         inner.MoveToDeadLetter();
-        Track(messages, _consumed);
+        Track(messages, _retained);
     }
 
     /// <inheritdoc />
     public void ReceiveLater(TimeSpan timeSpan)
     {
         inner.ReceiveLater(timeSpan);
-        Track(messages, _delayed);
+        Track(messages, _retained);
     }
 
     /// <inheritdoc />
     public void ReceiveLater(DateTimeOffset time)
     {
         inner.ReceiveLater(time);
-        Track(messages, _delayed);
+        Track(messages, _retained);
     }
 
     /// <inheritdoc />
@@ -96,7 +105,14 @@ internal class ClusteredQueueContextDecorator(IQueueContext inner, IReadOnlyList
 
     protected void TrackConsumed(IEnumerable<Message> handled) => Track(handled, _consumed);
 
-    protected void TrackDelayed(IEnumerable<Message> handled) => Track(handled, _delayed);
+    protected void TrackRetained(IEnumerable<Message> handled) => Track(handled, _retained);
+
+    // Moving a message out of the dead letter queue by hand can put it back into its partition.
+    protected void TrackMoved(IEnumerable<Message> handled)
+    {
+        foreach (var message in handled)
+            Track([message], DeadLetterConstants.IsDeadLetterQueue(message.QueueString ?? string.Empty) ? _retained : _consumed);
+    }
 
     // Whole-batch operations only apply to messages without an earlier outcome, as in the inner context.
     private void Track(IEnumerable<Message> handled, List<Message> outcome) =>
@@ -132,49 +148,49 @@ internal sealed class ClusteredBatchQueueContextDecorator(IBatchQueueContext inn
     public void MoveTo(string queueName, Message[] messages)
     {
         _inner.MoveTo(queueName, messages);
-        TrackConsumed(messages);
+        TrackMoved(messages);
     }
 
     /// <inheritdoc />
     public void MoveToDeadLetter(Message[] messages)
     {
         _inner.MoveToDeadLetter(messages);
-        TrackConsumed(messages);
+        TrackRetained(messages);
     }
 
     /// <inheritdoc />
     public void MoveToDeadLetter(Guid[] messageIds)
     {
         _inner.MoveToDeadLetter(messageIds);
-        TrackConsumed(Find(messageIds));
+        TrackRetained(Find(messageIds));
     }
 
     /// <inheritdoc />
     public void ReceiveLater(Message[] messages, TimeSpan timeSpan)
     {
         _inner.ReceiveLater(messages, timeSpan);
-        TrackDelayed(messages);
+        TrackRetained(messages);
     }
 
     /// <inheritdoc />
     public void ReceiveLater(Guid[] messageIds, TimeSpan timeSpan)
     {
         _inner.ReceiveLater(messageIds, timeSpan);
-        TrackDelayed(Find(messageIds));
+        TrackRetained(Find(messageIds));
     }
 
     /// <inheritdoc />
     public void ReceiveLater(Message[] messages, DateTimeOffset time)
     {
         _inner.ReceiveLater(messages, time);
-        TrackDelayed(messages);
+        TrackRetained(messages);
     }
 
     /// <inheritdoc />
     public void ReceiveLater(Guid[] messageIds, DateTimeOffset time)
     {
         _inner.ReceiveLater(messageIds, time);
-        TrackDelayed(Find(messageIds));
+        TrackRetained(Find(messageIds));
     }
 
     private IEnumerable<Message> Find(Guid[] messageIds) =>
