@@ -828,7 +828,7 @@ Addresses: the listeners bind to the queue endpoint address, and peers are told 
 >
 > **Setting or changing the secret:** stop every node, set the same secret on all of them, then start them again. Do not do this as a rolling restart. Nodes with different secrets, or with and without one, ignore each other, so each group would act as its own cluster: both would own every partition, deliver the same messages, and accept writes the other group never sees. When `SharedSecret` is not set, for example because of a mistyped configuration key, the node logs a warning at startup.
 >
-> A replica accepts a trim only from the node its own assignment lists as the partition's primary. A stale primary therefore cannot delete replica copies; its trim is refused and retried once the views agree.
+> A replica accepts a trim only from the node its own assignment lists as the partition's primary. A stale primary therefore cannot delete replica copies; its trim is refused and retried once the views agree. This guards against mistakes, not against hostile peers: the secret proves that a sender belongs to the cluster, not which node it is, so any host that knows the secret (or any host that reaches the port, without one) can claim to be the primary. Nodes running an earlier beta do not send the information this check needs, so replicas refuse their trims until they are upgraded.
 
 **Current limitations**
 

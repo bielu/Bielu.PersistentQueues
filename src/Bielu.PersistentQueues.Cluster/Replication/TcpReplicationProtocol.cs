@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Bielu.PersistentQueues.Partitioning;
@@ -73,9 +74,11 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     /// <param name="config">The cluster configuration, which supplies the node ID, payload limit and shared secret.</param>
     /// <param name="assignment">
     /// This node's view of partition ownership. A trim is only accepted from the node it lists as
-    /// the partition's primary, and only when this node is the replica.
+    /// the partition's primary, and only when this node is the replica. The sender states its own
+    /// node ID, so this stops stale primaries, not a hostile peer that can send accepted frames.
     /// </param>
     /// <param name="logger">The logger instance.</param>
+    /// <exception cref="ArgumentException">Thrown when the shared secret is set but too short.</exception>
     public TcpReplicationProtocol(IMessageStore store, IPEndPoint replicationEndpoint, ClusterConfiguration config,
         IPartitionAssignment assignment, ILogger<TcpReplicationProtocol> logger)
         : this(store, replicationEndpoint, logger,
@@ -191,6 +194,7 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
             {
                 Type = ReplicationMessageType.Trim,
                 QueueName = queueName,
+                SenderNodeId = _localNodeId,
                 MessageIds = messageIds.Select(ToWireMessageId).ToList()
             };
 
@@ -236,7 +240,6 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
         await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
         var stream = new NetworkStream(socket, ownsSocket: false);
 
-        request.SenderNodeId = _localNodeId;
         var requestBytes = _authenticator.Seal(ClusterChannel.ReplicationRequest, JsonSerializer.SerializeToUtf8Bytes(request));
         await stream.WriteAsync(BitConverter.GetBytes(requestBytes.Length), cancellationToken).ConfigureAwait(false);
         await stream.WriteAsync(requestBytes, cancellationToken).ConfigureAwait(false);
@@ -420,7 +423,7 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
         await stream.WriteAsync(new[] { ack }, cancellationToken).ConfigureAwait(false);
     }
 
-    private bool IsTrimFromCurrentPrimary(string partitionQueueName, Guid senderNodeId)
+    private bool IsTrimFromCurrentPrimary(string partitionQueueName, Guid? senderNodeId)
     {
         // Without an ownership view (the unauthenticated constructor) the sender cannot be checked.
         if (_assignment == null || !PartitionConstants.TryParsePartitionQueueName(partitionQueueName, out var queueName, out var partition))
@@ -483,8 +486,7 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
         await stream.ReadExactlyAsync(lengthBuffer, cancellationToken).ConfigureAwait(false);
         var length = BitConverter.ToInt32(lengthBuffer);
 
-        // A signed frame carries the timestamp and MAC on top of the payload.
-        var maxFrameBytes = _maxPayloadBytes + (_authenticator.Enabled ? ClusterAuthenticator.TrailerSize : 0);
+        var maxFrameBytes = _authenticator.GetMaxFrameBytes(_maxPayloadBytes);
         if (length <= 0 || length > maxFrameBytes)
             throw new InvalidDataException($"Replication frame length {length} is outside the allowed range 1..{maxFrameBytes}.");
 
@@ -576,7 +578,11 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
         public Guid? AfterSourceInstanceId { get; set; }
         public Guid? AfterMessageIdentifier { get; set; }
         public List<WireMessageId>? MessageIds { get; set; }
-        public Guid SenderNodeId { get; set; }
+
+        // Only trims are checked against the sender. Leaving it out of the other requests keeps the
+        // room MaxPayloadBytes gives a replicated write unchanged.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Guid? SenderNodeId { get; set; }
     }
 
     private sealed class WireMessageId

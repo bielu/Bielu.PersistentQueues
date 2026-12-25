@@ -185,11 +185,12 @@ public sealed class GossipClusterCoordinator : IClusterCoordinator
             await using var stream = new NetworkStream(socket, ownsSocket: true);
             using var buffer = new MemoryStream();
             var chunk = new byte[8192];
+            var maxFrameBytes = _authenticator.GetMaxFrameBytes(_config.MaxPayloadBytes);
             int read;
             while ((read = await stream.ReadAsync(chunk, timeoutCts.Token).ConfigureAwait(false)) > 0)
             {
-                if (buffer.Length + read > _config.MaxPayloadBytes)
-                    throw new InvalidDataException($"Gossip payload exceeds {_config.MaxPayloadBytes} bytes.");
+                if (buffer.Length + read > maxFrameBytes)
+                    throw new InvalidDataException($"Gossip frame exceeds {maxFrameBytes} bytes.");
                 buffer.Write(chunk, 0, read);
             }
 

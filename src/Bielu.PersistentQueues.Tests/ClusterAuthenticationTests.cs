@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
@@ -143,6 +143,101 @@ public class ClusterAuthenticationTests(ITestOutputHelper output) : TestBase(out
         Should.NotThrow(new ClusterConfiguration { SharedSecret = Secret }.Validate);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("short")]
+    public void constructors_reject_an_empty_or_short_shared_secret(string secret)
+    {
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, new MessageSerializer());
+        var config = new ClusterConfiguration { SharedSecret = secret };
+        var endpoint = new IPEndPoint(IPAddress.Loopback, 5000);
+        var assignment = new PartitionAssignmentTable(
+            new RecordingLogger<PartitionAssignmentTable>(OutputWriter, LogLevel.Information), replicationFactor: 2);
+
+        Should.Throw<ArgumentException>(() => new TcpReplicationProtocol(store, endpoint, config, assignment,
+                new RecordingLogger<TcpReplicationProtocol>(OutputWriter, LogLevel.Information)))
+            .ParamName.ShouldBe(nameof(ClusterConfiguration.SharedSecret));
+        Should.Throw<ArgumentException>(() => new GossipClusterCoordinator(config, endpoint,
+                new RecordingLogger<GossipClusterCoordinator>(OutputWriter, LogLevel.Information)))
+            .ParamName.ShouldBe(nameof(ClusterConfiguration.SharedSecret));
+    }
+
+    [Fact]
+    public async Task authenticated_replication_works_with_the_largest_payload_limit()
+    {
+        await AuthenticatedReplicationScenarioAsync(async ctx =>
+        {
+            var client = ctx.Client(Secret, ctx.PrimaryNodeId);
+            var message = NewMessage(ctx.PartitionQueueName);
+
+            (await client.ReplicateAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, [message], epoch: 1, ctx.Token)).ShouldBeTrue();
+            (await client.SyncPartitionAsync(ctx.ReplicaEndpoint, ctx.PartitionQueueName, null, ctx.Token))
+                .ShouldHaveSingleItem().Id.ShouldBe(message.Id);
+        }, maxPayloadBytes: int.MaxValue);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(-1, false)]
+    public async Task gossip_payload_limit_does_not_count_the_signature(int limitOffset, bool accepted)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var nodeId = Guid.NewGuid();
+        var payload = Encoding.UTF8.GetBytes(
+            $$"""{"SenderId":"{{nodeId}}","Members":[{"NodeId":"{{nodeId}}","QueueEndpointAddress":"127.0.0.1","QueueEndpointPort":5000,"GossipEndpointAddress":"127.0.0.1","GossipEndpointPort":5001,"State":{{(int)NodeState.Active}},"LastSeen":"{{DateTime.UtcNow:O}}","Generation":1}]}""");
+        var port = GetFreePort();
+        var logger = new RecordingLogger<GossipClusterCoordinator>(OutputWriter, LogLevel.Information);
+        using var coordinator = new GossipClusterCoordinator(
+            new ClusterConfiguration { SharedSecret = Secret, GossipPortOffset = 0, MaxPayloadBytes = payload.Length + limitOffset },
+            new IPEndPoint(IPAddress.Loopback, port), logger);
+        await coordinator.JoinAsync(cts.Token);
+
+        using (var client = new TcpClient())
+        {
+            await client.ConnectAsync(IPAddress.Loopback, port, cts.Token);
+            await client.GetStream().WriteAsync(Sign(Secret, payload, DateTimeOffset.UtcNow, channel: 1), cts.Token);
+        }
+
+        SpinWait.SpinUntil(() => coordinator.GetMembers().Any(m => m.NodeId == nodeId),
+            accepted ? TimeSpan.FromSeconds(5) : TimeSpan.FromMilliseconds(500)).ShouldBe(accepted);
+        await cts.CancelAsync();
+    }
+
+    [Fact]
+    public async Task replication_requests_name_the_sender_only_for_trims()
+    {
+        await AuthenticatedReplicationScenarioAsync(async ctx =>
+        {
+            var client = ctx.Client(null, ctx.PrimaryNodeId);
+            var message = NewMessage(ctx.PartitionQueueName);
+
+            var write = await CaptureRequestAsync(ctx,
+                endpoint => client.ReplicateAsync(endpoint, ctx.PartitionQueueName, [message], epoch: 1, ctx.Token));
+            var trim = await CaptureRequestAsync(ctx,
+                endpoint => client.TrimReplicaAsync(endpoint, ctx.PartitionQueueName, [message.Id], ctx.Token));
+
+            write.ShouldNotContain("SenderNodeId");
+            trim.ShouldContain($"\"SenderNodeId\":\"{ctx.PrimaryNodeId}\"");
+        });
+    }
+
+    private static async Task<string> CaptureRequestAsync(AuthenticatedReplication ctx, Func<IPEndPoint, Task<bool>> send)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var sending = send((IPEndPoint)listener.LocalEndpoint);
+        using var client = await listener.AcceptTcpClientAsync(ctx.Token);
+        var stream = client.GetStream();
+        var length = new byte[4];
+        await stream.ReadExactlyAsync(length, ctx.Token);
+        var frame = new byte[BitConverter.ToInt32(length)];
+        await stream.ReadExactlyAsync(frame, ctx.Token);
+        await stream.WriteAsync(new byte[] { 1 }, ctx.Token);
+        (await sending).ShouldBeTrue();
+        return Encoding.UTF8.GetString(frame);
+    }
+
     private GossipClusterCoordinator NewCoordinator(int port, string secret, params IPEndPoint[] seeds)
     {
         var config = new ClusterConfiguration
@@ -156,14 +251,15 @@ public class ClusterAuthenticationTests(ITestOutputHelper output) : TestBase(out
             new RecordingLogger<GossipClusterCoordinator>(OutputWriter, LogLevel.Information));
     }
 
-    private static byte[] Sign(string secret, byte[] payload, DateTimeOffset sentAt)
+    private const byte ReplicationRequestChannel = 2;
+
+    private static byte[] Sign(string secret, byte[] payload, DateTimeOffset sentAt, byte channel = ReplicationRequestChannel)
     {
-        const byte replicationRequestChannel = 2;
         var frame = new byte[payload.Length + sizeof(long) + HMACSHA256.HashSizeInBytes];
         payload.CopyTo(frame, 0);
         BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(payload.Length), sentAt.ToUnixTimeMilliseconds());
         var mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret),
-            (byte[])[replicationRequestChannel, .. frame.AsSpan(0, payload.Length + sizeof(long))]);
+            (byte[])[channel, .. frame.AsSpan(0, payload.Length + sizeof(long))]);
         mac.CopyTo(frame, payload.Length + sizeof(long));
         return frame;
     }
@@ -180,7 +276,8 @@ public class ClusterAuthenticationTests(ITestOutputHelper output) : TestBase(out
         return await stream.ReadAsync(buffer, ctx.Token);
     }
 
-    private async Task AuthenticatedReplicationScenarioAsync(Func<AuthenticatedReplication, Task> scenario)
+    private async Task AuthenticatedReplicationScenarioAsync(Func<AuthenticatedReplication, Task> scenario,
+        int maxPayloadBytes = ClusterConfiguration.DefaultMaxPayloadBytes)
     {
         using var env = LightningEnvironment();
         using var store = new LmdbMessageStore(env, new MessageSerializer());
@@ -197,14 +294,14 @@ public class ClusterAuthenticationTests(ITestOutputHelper output) : TestBase(out
 
         var replicaEndpoint = new IPEndPoint(IPAddress.Loopback, GetFreePort());
         await using var replica = new TcpReplicationProtocol(store, replicaEndpoint,
-            new ClusterConfiguration { NodeId = replicaNode.NodeId, SharedSecret = Secret }, assignment,
+            new ClusterConfiguration { NodeId = replicaNode.NodeId, SharedSecret = Secret, MaxPayloadBytes = maxPayloadBytes }, assignment,
             new RecordingLogger<TcpReplicationProtocol>(OutputWriter, LogLevel.Information));
 
         var clients = new List<TcpReplicationProtocol>();
         TcpReplicationProtocol Client(string? secret, Guid nodeId)
         {
             var client = new TcpReplicationProtocol(store, new IPEndPoint(IPAddress.Loopback, 0),
-                new ClusterConfiguration { NodeId = nodeId, SharedSecret = secret }, assignment,
+                new ClusterConfiguration { NodeId = nodeId, SharedSecret = secret, MaxPayloadBytes = maxPayloadBytes }, assignment,
                 new RecordingLogger<TcpReplicationProtocol>(OutputWriter, LogLevel.Information));
             clients.Add(client);
             return client;

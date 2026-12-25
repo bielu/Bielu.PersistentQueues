@@ -159,9 +159,7 @@ public sealed class ClusterConfiguration
                 $"Replica trim interval must be zero (disabled) or between {MinTimerInterval} and {MaxTimerInterval}.");
         if (ReplicaTrimGracePeriod < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(ReplicaTrimGracePeriod), ReplicaTrimGracePeriod, "Replica trim grace period must not be negative.");
-        if (SharedSecret != null && SharedSecret.Length < MinSharedSecretLength)
-            throw new ArgumentException(
-                $"The shared secret must be at least {MinSharedSecretLength} characters long.", nameof(SharedSecret));
+        ValidateSharedSecret(SharedSecret);
         if (AdvertisedAddress != null)
             ValidateAdvertisedAddress(AdvertisedAddress);
     }
@@ -190,6 +188,13 @@ public sealed class ClusterConfiguration
             throw new ArgumentException(
                 $"'{address}' cannot be advertised to peers. Set {nameof(AdvertisedAddress)} to an address other nodes can reach.",
                 nameof(AdvertisedAddress));
+    }
+
+    internal static void ValidateSharedSecret(string? sharedSecret)
+    {
+        if (sharedSecret != null && sharedSecret.Length < MinSharedSecretLength)
+            throw new ArgumentException(
+                $"The shared secret must be at least {MinSharedSecretLength} characters long.", nameof(SharedSecret));
     }
 
     internal static void ValidateReplicationFactor(int replicationFactor)

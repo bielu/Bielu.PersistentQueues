@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Security.Cryptography;
@@ -24,16 +24,25 @@ internal sealed class ClusterAuthenticator
     private readonly byte[]? _key;
     private readonly TimeProvider _timeProvider;
 
+    /// <exception cref="ArgumentException">Thrown when the secret is set but too short.</exception>
     public ClusterAuthenticator(string? sharedSecret, TimeProvider? timeProvider = null)
     {
-        _key = string.IsNullOrEmpty(sharedSecret) ? null : Encoding.UTF8.GetBytes(sharedSecret);
+        // Checked here as well as in ClusterConfiguration.Validate, so an empty or short secret can
+        // never silently turn authentication off for a directly constructed coordinator or protocol.
+        ClusterConfiguration.ValidateSharedSecret(sharedSecret);
+        _key = sharedSecret == null ? null : Encoding.UTF8.GetBytes(sharedSecret);
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>Gets an authenticator that passes frames through unchanged.</summary>
     public static ClusterAuthenticator None { get; } = new(null);
 
-    public bool Enabled => _key != null;
+    /// <summary>
+    /// Gets the largest frame that can carry a payload of <paramref name="maxPayloadBytes"/>: a signed
+    /// frame adds the timestamp and MAC. It is a <see cref="long"/> so the sum cannot overflow.
+    /// </summary>
+    public long GetMaxFrameBytes(int maxPayloadBytes) =>
+        _key == null ? maxPayloadBytes : (long)maxPayloadBytes + TrailerSize;
 
     /// <summary>Appends the timestamp and MAC to <paramref name="payload"/>.</summary>
     public byte[] Seal(ClusterChannel channel, byte[] payload)
