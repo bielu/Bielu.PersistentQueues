@@ -59,6 +59,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
     private readonly IContentSerializer _contentSerializer;
     private readonly CancellationTokenSource _cts = new();
     private readonly object _reconcileLock = new();
+    private readonly object _deadLetterLock = new();
     private readonly ConsumedMessageLog _consumedMessages = new();
     // Queues assigned while this node knew no other active node. It may be joining a running
     // cluster, so owning every partition is only a guess until the first peer is discovered.
@@ -206,7 +207,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
     {
         // For non-partitioned receive, delegate directly
         var received = _innerPartitionedQueue.Receive(queueName, pollIntervalInMilliseconds, cancellationToken);
-        return IsTrimmingEnabled && IsPartitionQueue(queueName) ? TrackAsync(received, cancellationToken) : received;
+        return IsTrimmingEnabled && IsTracked(queueName) ? TrackAsync(received, cancellationToken) : received;
     }
 
     /// <inheritdoc />
@@ -216,7 +217,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
     {
         var received = _innerPartitionedQueue.ReceiveBatch(queueName, maxMessages, batchTimeoutInMilliseconds,
             pollIntervalInMilliseconds, cancellationToken);
-        return IsTrimmingEnabled && IsPartitionQueue(queueName) ? TrackBatchesAsync(received, cancellationToken) : received;
+        return IsTrimmingEnabled && IsTracked(queueName) ? TrackBatchesAsync(received, cancellationToken) : received;
     }
 
     private async IAsyncEnumerable<IMessageContext> TrackAsync(IAsyncEnumerable<IMessageContext> received,
@@ -580,11 +581,29 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
 
     /// <inheritdoc />
     public int RequeueDeadLetterMessages()
-        => _innerPartitionedQueue.RequeueDeadLetterMessages();
+    {
+        // Not while the queue is being cleared, or requeued messages would be recorded as consumed.
+        lock (_deadLetterLock)
+            return _innerPartitionedQueue.RequeueDeadLetterMessages();
+    }
 
     /// <inheritdoc />
     public int ClearDeadLetterQueue()
-        => _innerPartitionedQueue.ClearDeadLetterQueue();
+    {
+        if (!IsTrimmingEnabled)
+            return _innerPartitionedQueue.ClearDeadLetterQueue();
+
+        lock (_deadLetterLock)
+        {
+            // A message added between the two calls is cleared without being recorded, which only
+            // leaves its replica copy behind.
+            var cleared = Store.PersistedIncoming(DeadLetterConstants.QueueName).ToList();
+            var count = _innerPartitionedQueue.ClearDeadLetterQueue();
+            foreach (var message in cleared)
+                RecordConsumed(message);
+            return count;
+        }
+    }
 
     // ---- Failover handling ----
 
@@ -759,58 +778,46 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
 
     private bool IsTrimmingEnabled => _config.ReplicationFactor > 1 && _config.ReplicaTrimInterval > TimeSpan.Zero;
 
-    private static bool IsPartitionQueue(string? queueName) =>
-        queueName != null && PartitionConstants.TryParsePartitionQueueName(queueName, out _, out _);
+    // Dead-lettered messages keep their replica copy until they are consumed from the dead letter queue.
+    private static bool IsTracked(string queueName) =>
+        PartitionQueueName.IsValid(queueName) || DeadLetterConstants.IsDeadLetterQueue(queueName);
 
-    void IConsumptionObserver.OnDelaying(IReadOnlyList<Message> messages)
-    {
-        // A dead-lettered message that was requeued keeps its ID, so an earlier entry may exist.
-        // It has to go before the commit: a short delay could return the message, and have it
-        // consumed again, before the commit call completes.
-        foreach (var message in messages)
-        {
-            if (message.QueueString is { } queueName)
-                _consumedMessages.Forget(queueName, [message.Id]);
-        }
-    }
-
-    void IConsumptionObserver.OnCommitted(IReadOnlyList<Message> consumed, IReadOnlyList<Message> delayed)
+    void IConsumptionObserver.OnCommitting(IReadOnlyList<Message> consumed, IReadOnlyList<Message> retained)
     {
         foreach (var message in consumed)
             RecordConsumed(message);
+        Forget(retained);
+    }
 
-        if (delayed.Count == 0)
-            return;
+    void IConsumptionObserver.OnCommitFailed(IReadOnlyList<Message> consumed) => Forget(consumed);
 
-        try
+    private void Forget(IReadOnlyList<Message> messages)
+    {
+        foreach (var message in messages)
         {
-            // Delaying a message that is out of attempts dead-letters it instead, which is final.
-            if (!Store.GetAllQueues().Contains(DeadLetterConstants.QueueName))
-                return;
-
-            foreach (var message in delayed)
-            {
-                if (Store.GetMessage(DeadLetterConstants.QueueName, message.Id) != null)
-                    RecordConsumed(message);
-            }
-        }
-        catch (Exception ex)
-        {
-            // The commit itself succeeded, so do not fail it. The replica just keeps the copies.
-            _logger.LogWarning(ex, "Could not check for dead-lettered messages; their replica copies are kept");
+            if (GetSourcePartition(message) is { } partitionQueueName)
+                _consumedMessages.Forget(partitionQueueName, [message.Id]);
         }
     }
 
     private void RecordConsumed(Message message)
     {
-        if (message.QueueString is not { } queueName || !IsPartitionQueue(queueName))
+        if (GetSourcePartition(message) is not { } partitionQueueName)
             return;
 
-        if (!_consumedMessages.Record(queueName, message.Id) && Interlocked.Exchange(ref _consumedLogOverflowed, 1) == 0)
+        if (!_consumedMessages.Record(partitionQueueName, message.Id) && Interlocked.Exchange(ref _consumedLogOverflowed, 1) == 0)
         {
             _logger.LogWarning("Messages of {Partition} are consumed faster than their replica copies are trimmed, or its " +
-                "replica is unavailable. The oldest copies stay on the replica and can be redelivered after a failover", queueName);
+                "replica is unavailable. The oldest copies stay on the replica and can be redelivered after a failover", partitionQueueName);
         }
+    }
+
+    private static string? GetSourcePartition(Message message)
+    {
+        var queueName = message.QueueString;
+        if (queueName != null && DeadLetterConstants.IsDeadLetterQueue(queueName))
+            queueName = message.OriginalQueue;
+        return queueName != null && PartitionQueueName.IsValid(queueName) ? queueName : null;
     }
 
     private async Task RunReplicaTrimLoopAsync(CancellationToken cancellationToken)
@@ -881,8 +888,8 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
             if (batch.Count == 0)
                 break;
 
-            // A message can come back under the same ID, for example when it is requeued from the
-            // dead letter queue. It is live again, so its replica copy has to stay.
+            // A message can come back under the same ID when it is moved to another queue and back.
+            // It is live again, so its replica copy has to stay.
             var gone = batch.Where(id => Store.GetMessage(partitionQueueName, id) == null).ToList();
             if (gone.Count > 0 &&
                 !await _replication.TrimReplicaAsync(replicaEndpoint, partitionQueueName, gone, cancellationToken).ConfigureAwait(false))
