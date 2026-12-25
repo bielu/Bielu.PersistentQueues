@@ -98,7 +98,7 @@ public sealed class PartitionAssignmentTable : IPartitionAssignment
 
             for (var i = 0; i < partitionCount; i++)
             {
-                var (primary, replica) = ComputeOwners(i, orderedNodes);
+                var (primary, replica) = ComputeOwners(i, orderedNodes, _replicationFactor);
                 partitions.Add(new PartitionReplica
                 {
                     QueueName = queueName,
@@ -135,7 +135,7 @@ public sealed class PartitionAssignmentTable : IPartitionAssignment
             {
                 foreach (var partition in partitions)
                 {
-                    var (primary, replica) = ComputeOwners(partition.PartitionIndex, orderedNodes);
+                    var (primary, replica) = ComputeOwners(partition.PartitionIndex, orderedNodes, _replicationFactor);
                     if (primary == partition.PrimaryNodeId && replica == partition.ReplicaNodeId)
                         continue;
 
@@ -195,13 +195,13 @@ public sealed class PartitionAssignmentTable : IPartitionAssignment
         }
     }
 
-    private static List<NodeInfo> OrderNodes(IReadOnlyList<NodeInfo> nodes) =>
+    internal static List<NodeInfo> OrderNodes(IReadOnlyList<NodeInfo> nodes) =>
         nodes.DistinctBy(n => n.NodeId).OrderBy(n => n.NodeId).ToList();
 
-    private (Guid Primary, Guid Replica) ComputeOwners(int partitionIndex, List<NodeInfo> orderedNodes)
+    internal static (Guid Primary, Guid Replica) ComputeOwners(int partitionIndex, List<NodeInfo> orderedNodes, int replicationFactor)
     {
         var primary = orderedNodes[partitionIndex % orderedNodes.Count].NodeId;
-        var replica = _replicationFactor > 1 && orderedNodes.Count > 1
+        var replica = replicationFactor > 1 && orderedNodes.Count > 1
             ? orderedNodes[(partitionIndex + 1) % orderedNodes.Count].NodeId
             : Guid.Empty;
         return (primary, replica);

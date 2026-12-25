@@ -248,60 +248,74 @@ public sealed class GossipClusterCoordinator : IClusterCoordinator
 
     private void MergeGossipState(List<GossipNodeEntry> remoteMembers)
     {
-        foreach (var remote in remoteMembers)
+        // Raise events only after the whole table is merged, so handlers never compute partition
+        // ownership from a half-merged membership.
+        var changes = new List<(ClusterMembershipChangeType ChangeType, NodeInfo Node)>();
+        try
         {
-            // Only this node is authoritative about its own state; never let a peer's
-            // (possibly stale) view mark the local node as suspected or dead.
-            if (remote.NodeId == LocalNode.NodeId)
-                continue;
+            foreach (var remote in remoteMembers)
+                MergeGossipEntry(remote, changes);
+        }
+        finally
+        {
+            foreach (var (changeType, node) in changes)
+                OnMembershipChanged(changeType, node);
+        }
+    }
 
-            var endpoint = new IPEndPoint(IPAddress.Parse(remote.QueueEndpointAddress), remote.QueueEndpointPort);
-            var gossipEndpoint = new IPEndPoint(IPAddress.Parse(remote.GossipEndpointAddress), remote.GossipEndpointPort);
+    private void MergeGossipEntry(GossipNodeEntry remote, List<(ClusterMembershipChangeType ChangeType, NodeInfo Node)> changes)
+    {
+        // Only this node is authoritative about its own state; never let a peer's
+        // (possibly stale) view mark the local node as suspected or dead.
+        if (remote.NodeId == LocalNode.NodeId)
+            return;
 
-            if (_members.TryGetValue(remote.NodeId, out var existing))
+        var endpoint = new IPEndPoint(IPAddress.Parse(remote.QueueEndpointAddress), remote.QueueEndpointPort);
+        var gossipEndpoint = new IPEndPoint(IPAddress.Parse(remote.GossipEndpointAddress), remote.GossipEndpointPort);
+
+        if (_members.TryGetValue(remote.NodeId, out var existing))
+        {
+            // Use generation + LastSeen for conflict resolution (higher wins)
+            if (remote.Generation > existing.Generation ||
+                (remote.Generation == existing.Generation && remote.LastSeen > existing.LastSeen))
             {
-                // Use generation + LastSeen for conflict resolution (higher wins)
-                if (remote.Generation > existing.Generation ||
-                    (remote.Generation == existing.Generation && remote.LastSeen > existing.LastSeen))
-                {
-                    var oldState = existing.State;
-                    existing.QueueEndpoint = endpoint;
-                    existing.GossipEndpoint = gossipEndpoint;
-                    existing.State = remote.State;
-                    existing.LastSeen = remote.LastSeen;
-                    existing.Generation = remote.Generation;
+                var oldState = existing.State;
+                existing.QueueEndpoint = endpoint;
+                existing.GossipEndpoint = gossipEndpoint;
+                existing.State = remote.State;
+                existing.LastSeen = remote.LastSeen;
+                existing.Generation = remote.Generation;
 
-                    if (oldState != remote.State)
+                if (oldState != remote.State)
+                {
+                    changes.Add((remote.State switch
                     {
-                        OnMembershipChanged(remote.State switch
-                        {
-                            NodeState.Active when oldState is NodeState.Suspected or NodeState.Dead =>
-                                ClusterMembershipChangeType.NodeRecovered,
-                            NodeState.Suspected => ClusterMembershipChangeType.NodeSuspected,
-                            NodeState.Dead => ClusterMembershipChangeType.NodeDead,
-                            NodeState.Draining => ClusterMembershipChangeType.NodeLeft,
-                            _ => ClusterMembershipChangeType.NodeJoined
-                        }, existing);
-                    }
+                        NodeState.Active when oldState is NodeState.Suspected or NodeState.Dead =>
+                            ClusterMembershipChangeType.NodeRecovered,
+                        NodeState.Suspected => ClusterMembershipChangeType.NodeSuspected,
+                        NodeState.Dead => ClusterMembershipChangeType.NodeDead,
+                        NodeState.Draining => ClusterMembershipChangeType.NodeLeft,
+                        _ => ClusterMembershipChangeType.NodeJoined
+                    }, existing));
                 }
             }
-            else
+        }
+        else
+        {
+            // New node discovered
+            var newNode = new NodeInfo
             {
-                // New node discovered
-                var newNode = new NodeInfo
-                {
-                    NodeId = remote.NodeId,
-                    QueueEndpoint = endpoint,
-                    GossipEndpoint = gossipEndpoint,
-                    State = remote.State,
-                    LastSeen = remote.LastSeen,
-                    Generation = remote.Generation
-                };
-                if (_members.TryAdd(remote.NodeId, newNode))
-                {
-                    _logger.LogInformation("Discovered new node {NodeId} at {Endpoint}", remote.NodeId, endpoint);
-                    OnMembershipChanged(ClusterMembershipChangeType.NodeJoined, newNode);
-                }
+                NodeId = remote.NodeId,
+                QueueEndpoint = endpoint,
+                GossipEndpoint = gossipEndpoint,
+                State = remote.State,
+                LastSeen = remote.LastSeen,
+                Generation = remote.Generation
+            };
+            if (_members.TryAdd(remote.NodeId, newNode))
+            {
+                _logger.LogInformation("Discovered new node {NodeId} at {Endpoint}", remote.NodeId, endpoint);
+                changes.Add((ClusterMembershipChangeType.NodeJoined, newNode));
             }
         }
     }

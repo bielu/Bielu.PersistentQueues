@@ -265,13 +265,33 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
             assignments.Count(a => a.PrimaryNodeId == joined.NodeId).ShouldBe(PartitionCount / 2);
             assignments.ShouldAllBe(a => a.ReplicaNodeId != Guid.Empty && a.ReplicaNodeId != a.PrimaryNodeId);
 
-            // For partitions handed over to the joined node, this node is now the replica and
-            // pulls from the new primary (which in turn pulls from this node).
-            var expected = assignments
-                .Where(a => a.ReplicaNodeId == ctx.Local.NodeId)
-                .Select(a => a.PartitionKey);
-            ctx.Replication.SyncRequests.Select(r => r.QueueName).ShouldBe(expected, ignoreOrder: true);
+            // This node cannot tell whether it or the other node is the newcomer, so on first
+            // contact it pulls every partition: as replica of the ones it handed over, and as
+            // primary of the ones it keeps, which the other node may have owned until now.
+            ctx.Replication.SyncRequests.Select(r => r.QueueName)
+                .ShouldBe(assignments.Select(a => a.PartitionKey), ignoreOrder: true);
         }, nodeCount: 1);
+    }
+
+    [Fact]
+    public async Task node_recovering_does_not_pull_partitions_the_local_node_kept_as_primary()
+    {
+        await ClusterScenarioAsync(ctx =>
+        {
+            // The peer dies and comes back: this node stayed primary throughout, so pulling its
+            // own partitions would only redeliver messages that were already consumed.
+            var remote = ctx.Remotes[0];
+            var kept = ctx.Assignment.GetAssignments(QueueName)
+                .Where(a => a.PrimaryNodeId == ctx.Local.NodeId).Select(a => a.PartitionKey).ToList();
+
+            remote.State = NodeState.Dead;
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeDead, remote);
+            remote.State = NodeState.Active;
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeRecovered, remote);
+
+            kept.ShouldNotBeEmpty();
+            ctx.Replication.SyncRequests.Select(r => r.QueueName).ShouldNotContain(q => kept.Contains(q));
+        });
     }
 
     [Fact]
