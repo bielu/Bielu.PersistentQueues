@@ -101,6 +101,58 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
         replica.Holds(partition, stranded.Id).ShouldBeTrue("the only copy of the message was deleted");
     }
 
+    [Fact]
+    public async Task handoff_to_two_new_owners_gives_the_replica_what_the_primary_recovered_later()
+    {
+        // Partition 3 of 4 belongs to nodes 4 and 1. When node 1 leaves it moves to nodes 2 and 3,
+        // and node 2 is held back until node 3 has read the still empty partition from it.
+        const int partitionCount = 4;
+        const int partition = 3;
+        var partitionQueueName = PartitionConstants.FormatPartitionQueueName(QueueName, partition);
+        var armed = false;
+        var replicaRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task BeforePrimarySyncAsync(string queueName) =>
+            Volatile.Read(ref armed) && queueName == partitionQueueName ? replicaRead.Task.WaitAsync(TimeSpan.FromSeconds(10)) : Task.CompletedTask;
+        void AfterReplicaSync(string queueName, int count)
+        {
+            if (!Volatile.Read(ref armed) || queueName != partitionQueueName)
+                return;
+            count.ShouldBe(0);
+            replicaRead.TrySetResult();
+        }
+
+        static Guid Id(int i) => new($"00000000-0000-0000-0000-00000000000{i}");
+        var leaving = StartNode(Id(1), partitionCount, replicationFactor: 2);
+        var leavingDisposed = false;
+        try
+        {
+            await using var newPrimary = StartNode(Id(2), partitionCount, 2,
+                inner => new HookedReplicationProtocolDecorator(inner) { BeforeSync = BeforePrimarySyncAsync }, leaving.GossipEndpoint);
+            await using var newReplica = StartNode(Id(3), partitionCount, 2,
+                inner => new HookedReplicationProtocolDecorator(inner) { AfterSync = AfterReplicaSync }, leaving.GossipEndpoint);
+            await using var source = StartNode(Id(4), partitionCount, 2, wrap: null, leaving.GossipEndpoint);
+            await WaitUntilAsync(() => new[] { leaving, newPrimary, newReplica, source }.All(n =>
+                n.Assignment.GetPrimaryPartitions(Id(4)).Count == 1 && n.OwnedCount == 1));
+            var message = NewMessage(QueueName);
+            source.Queue.EnqueueToPartition(message, partition);
+            newPrimary.Holds(partition, message.Id).ShouldBeFalse();
+            newReplica.Holds(partition, message.Id).ShouldBeFalse();
+
+            Volatile.Write(ref armed, true);
+            leavingDisposed = true;
+            await leaving.DisposeAsync();
+
+            await WaitUntilAsync(() => newPrimary.Holds(partition, message.Id));
+            replicaRead.Task.IsCompletedSuccessfully.ShouldBeTrue();
+            await WaitUntilAsync(() => newReplica.Holds(partition, message.Id));
+        }
+        finally
+        {
+            if (!leavingDisposed)
+                await leaving.DisposeAsync();
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -114,7 +166,11 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
     private Node StartNode(Guid nodeId, params IPEndPoint[] seeds) =>
         StartNode(nodeId, PartitionCount, replicationFactor: 2, seeds);
 
-    private Node StartNode(Guid nodeId, int partitionCount, int replicationFactor, params IPEndPoint[] seeds)
+    private Node StartNode(Guid nodeId, int partitionCount, int replicationFactor, params IPEndPoint[] seeds) =>
+        StartNode(nodeId, partitionCount, replicationFactor, wrap: null, seeds);
+
+    private Node StartNode(Guid nodeId, int partitionCount, int replicationFactor,
+        Func<IReplicationProtocol, IReplicationProtocol>? wrap, params IPEndPoint[] seeds)
     {
         var config = new ClusterConfiguration
         {
@@ -142,9 +198,10 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
             new RecordingLogger<GossipClusterCoordinator>(OutputWriter, LogLevel.Information));
         var assignment = new PartitionAssignmentTable(
             new RecordingLogger<PartitionAssignmentTable>(OutputWriter, LogLevel.Information), replicationFactor);
-        var replication = new TcpReplicationProtocol(queue.Store,
+        IReplicationProtocol replication = new TcpReplicationProtocol(queue.Store,
             new IPEndPoint(endpoint.Address, endpoint.Port + config.GossipPortOffset + 1), config, assignment,
             new RecordingLogger<TcpReplicationProtocol>(OutputWriter, LogLevel.Information));
+        replication = wrap?.Invoke(replication) ?? replication;
         var clustered = new ClusteredPartitionedQueueDecorator(partitioned, coordinator, assignment, replication, config,
             new RecordingLogger<ClusteredPartitionedQueueDecorator>(OutputWriter, LogLevel.Information));
         clustered.StartCluster();
@@ -175,6 +232,35 @@ public class ClusterEndToEndTests(ITestOutputHelper output) : TestBase(output)
                 // Taken by another process; try another block.
             }
         }
+    }
+
+    /// <summary>Lets a test order the partition copies of different nodes.</summary>
+    private sealed class HookedReplicationProtocolDecorator(IReplicationProtocol inner) : IReplicationProtocol
+    {
+        public Func<string, Task>? BeforeSync { get; init; }
+        public Action<string, int>? AfterSync { get; init; }
+
+        public async Task<IReadOnlyList<Message>> SyncPartitionAsync(IPEndPoint sourceEndpoint, string queueName,
+            MessageId? afterMessageId, CancellationToken cancellationToken = default)
+        {
+            if (BeforeSync != null)
+                await BeforeSync(queueName);
+            var page = await inner.SyncPartitionAsync(sourceEndpoint, queueName, afterMessageId, cancellationToken);
+            AfterSync?.Invoke(queueName, page.Count);
+            return page;
+        }
+
+        public Task<bool> ReplicateAsync(IPEndPoint replicaEndpoint, string queueName, IReadOnlyList<Message> messages, long epoch,
+            CancellationToken cancellationToken = default) =>
+            inner.ReplicateAsync(replicaEndpoint, queueName, messages, epoch, cancellationToken);
+
+        public Task<bool> TrimReplicaAsync(IPEndPoint replicaEndpoint, string queueName, IReadOnlyList<MessageId> messageIds,
+            CancellationToken cancellationToken = default) =>
+            inner.TrimReplicaAsync(replicaEndpoint, queueName, messageIds, cancellationToken);
+
+        public Task StartListeningAsync(CancellationToken cancellationToken = default) => inner.StartListeningAsync(cancellationToken);
+        public void Dispose() => inner.Dispose();
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     private sealed record Node(ClusteredPartitionedQueueDecorator Queue, IPartitionAssignment Assignment, Guid NodeId,

@@ -180,3 +180,5 @@ const Bielu.PersistentQueues.Cluster.ClusterConfiguration.MinSharedSecretLength 
 Bielu.PersistentQueues.Cluster.ClusterConfiguration.SharedSecret.get -> string?
 Bielu.PersistentQueues.Cluster.ClusterConfiguration.SharedSecret.set -> void
 Bielu.PersistentQueues.Cluster.TcpReplicationProtocol.TcpReplicationProtocol(Bielu.PersistentQueues.Storage.IMessageStore! store, System.Net.IPEndPoint! replicationEndpoint, Bielu.PersistentQueues.Cluster.ClusterConfiguration! config, Bielu.PersistentQueues.Cluster.IPartitionAssignment! assignment, Microsoft.Extensions.Logging.ILogger<Bielu.PersistentQueues.Cluster.TcpReplicationProtocol!>! logger) -> void
+Bielu.PersistentQueues.Cluster.ClusterConfiguration.RequireReplicaForWrites.get -> bool
+Bielu.PersistentQueues.Cluster.ClusterConfiguration.RequireReplicaForWrites.set -> void
