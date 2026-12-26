@@ -145,6 +145,285 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
     }
 
     [Fact]
+    public async Task synchronous_writes_continue_with_one_copy_and_a_warning_once_the_replica_is_dead()
+    {
+        await ClusterScenarioAsync(ctx =>
+        {
+            var partition = ctx.PartitionsWhere(a => a.PrimaryNodeId == ctx.Local.NodeId).First();
+            var remote = ctx.Remotes[0];
+
+            // Unreachable but still assigned: the caller learns that the write has one copy
+            remote.State = NodeState.Suspected;
+            Should.Throw<ClusterReplicationException>(() => ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), partition));
+
+            remote.State = NodeState.Dead;
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeDead, remote);
+            var message = NewMessage(QueueName);
+            ctx.Clustered.EnqueueToPartition(message, partition);
+
+            ctx.Queue.Store.GetMessage(PartitionQueue(partition), message.Id).ShouldNotBeNull();
+            ctx.Replication.CallsSnapshot().ShouldBeEmpty();
+            ctx.Logger.ErrorMessages.ShouldContain(m => m.Contains("have no replica left") && m.Contains("single copy"));
+        });
+    }
+
+    [Fact]
+    public async Task requiring_a_replica_rejects_writes_before_storing_them_until_a_replica_is_available()
+    {
+        await ClusterScenarioAsync(ctx =>
+        {
+            var partition = ctx.PartitionsWhere(a => a.PrimaryNodeId == ctx.Local.NodeId).First();
+            var remote = ctx.Remotes[0];
+            var message = NewMessage(QueueName);
+
+            void ShouldReject()
+            {
+                Should.Throw<ClusterReplicationException>(() => ctx.Clustered.EnqueueToPartition(message, partition))
+                    .Message.ShouldContain("not stored");
+                ctx.Queue.Store.PersistedIncoming(PartitionQueue(partition)).ShouldBeEmpty();
+                ctx.Queue.Store.PersistedOutgoing().ShouldBeEmpty();
+            }
+
+            remote.State = NodeState.Suspected;
+            ShouldReject();
+
+            remote.State = NodeState.Dead;
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeDead, remote);
+            ctx.Assignment.GetAssignment(QueueName, partition)!.ReplicaNodeId.ShouldBe(Guid.Empty);
+            ShouldReject();
+
+            remote.State = NodeState.Active;
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeRecovered, remote);
+            ctx.Clustered.EnqueueToPartition(message, partition);
+            ctx.Replication.CallsSnapshot().ShouldHaveSingleItem().Messages.ShouldHaveSingleItem().Id.ShouldBe(message.Id);
+        }, configure: c => c.RequireReplicaForWrites = true);
+    }
+
+    [Theory]
+    [InlineData(ReplicationMode.Asynchronous, 2)]
+    [InlineData(ReplicationMode.Synchronous, 1)]
+    public void validate_rejects_requiring_a_replica_without_synchronous_replication(ReplicationMode mode, int replicationFactor)
+    {
+        var config = new ClusterConfiguration
+        {
+            RequireReplicaForWrites = true,
+            ReplicationMode = mode,
+            ReplicationFactor = replicationFactor
+        };
+
+        Should.Throw<ArgumentException>(config.Validate).ParamName.ShouldBe(nameof(ClusterConfiguration.RequireReplicaForWrites));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task open_receive_stops_when_the_partition_moves_to_another_node(bool batch)
+    {
+        await ClusterScenarioAsync(async (ctx, token) =>
+        {
+            var partition = LosePartitionOnJoin;
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), partition);
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), partition);
+            await using var stream = (batch
+                ? ctx.Clustered.ReceiveBatchFromPartition(QueueName, partition, 1, 0, 20, token).Select(b => b.Messages[0].Id)
+                : ctx.Clustered.ReceiveFromPartition(QueueName, partition, 20, token).Select(c => c.Message.Id)).GetAsyncEnumerator(token);
+            (await stream.MoveNextAsync()).ShouldBeTrue();
+
+            ctx.JoinSecondNode();
+
+            // Both messages are still in the local store, but now belong to the other node
+            ctx.Queue.Store.PersistedIncoming(PartitionQueue(partition)).Count().ShouldBe(2);
+            (await stream.MoveNextAsync()).ShouldBeFalse();
+        }, nodeCount: 1, nodeIds: OrderedNodeIds);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task waiting_receive_stops_when_the_partition_moves_to_another_node(bool collectingBatch)
+    {
+        await ClusterScenarioAsync(async (ctx, token) =>
+        {
+            var partition = LosePartitionOnJoin;
+            if (collectingBatch)
+                ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), partition);
+
+            // Without messages the receive is idle; with one it waits a minute for the batch to fill up
+            await using var stream = ctx.Clustered.ReceiveBatchFromPartition(QueueName, partition, 10, 60_000, 20, token).GetAsyncEnumerator(token);
+            var next = stream.MoveNextAsync().AsTask();
+            await DeterministicDelayAsync(100, token);
+            next.IsCompleted.ShouldBeFalse();
+
+            ctx.JoinSecondNode();
+
+            (await next.WaitAsync(TimeSpan.FromSeconds(2), token)).ShouldBeFalse();
+        }, nodeCount: 1, nodeIds: OrderedNodeIds);
+    }
+
+    [Fact]
+    public async Task second_receive_waiting_for_the_partition_ends_when_ownership_moves()
+    {
+        await ClusterScenarioAsync(async (ctx, token) =>
+        {
+            var partition = LosePartitionOnJoin;
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), partition);
+            await using var first = ctx.Clustered.ReceiveFromPartition(QueueName, partition, 20, token).GetAsyncEnumerator(token);
+            (await first.MoveNextAsync()).ShouldBeTrue();
+            await using var second = ctx.Clustered.ReceiveFromPartition(QueueName, partition, 20, token).GetAsyncEnumerator(token);
+            var waiting = second.MoveNextAsync().AsTask();
+            waiting.IsCompleted.ShouldBeFalse();
+
+            ctx.JoinSecondNode();
+
+            (await waiting.WaitAsync(TimeSpan.FromSeconds(2), token)).ShouldBeFalse();
+        }, nodeCount: 1, nodeIds: OrderedNodeIds);
+    }
+
+    [Fact]
+    public async Task receive_from_partitions_continues_with_the_partitions_the_node_still_owns()
+    {
+        await ClusterScenarioAsync(async (ctx, token) =>
+        {
+            const int kept = 0;
+            var lost = LosePartitionOnJoin;
+            ctx.Clustered.EnqueueToPartition(NewMessage(QueueName), lost);
+            await using var stream = ctx.Clustered.ReceiveFromPartitions(QueueName, [lost, kept], 20, token).GetAsyncEnumerator(token);
+            (await stream.MoveNextAsync()).ShouldBeTrue();
+            stream.Current.Message.QueueString.ShouldBe(PartitionQueue(lost));
+
+            ctx.JoinSecondNode();
+            for (var i = 0; i < 3; i++)
+            {
+                var message = NewMessage(QueueName);
+                ctx.Clustered.EnqueueToPartition(message, kept);
+                (await stream.MoveNextAsync()).ShouldBeTrue();
+                stream.Current.Message.Id.ShouldBe(message.Id);
+                stream.Current.QueueContext.SuccessfullyReceived();
+                stream.Current.QueueContext.CommitChanges();
+            }
+
+            ctx.Queue.Store.PersistedIncoming(PartitionQueue(lost)).ShouldHaveSingleItem();
+        }, nodeCount: 1, nodeIds: OrderedNodeIds);
+    }
+
+    [Fact]
+    public async Task receive_continues_when_another_partition_moves()
+    {
+        await ClusterScenarioAsync(async (ctx, token) =>
+        {
+            const int kept = 0;
+            await using var stream = ctx.Clustered.ReceiveFromPartition(QueueName, kept, 20, token).GetAsyncEnumerator(token);
+            var next = stream.MoveNextAsync().AsTask();
+
+            ctx.JoinSecondNode();
+            var message = NewMessage(QueueName);
+            ctx.Clustered.EnqueueToPartition(message, kept);
+
+            (await next).ShouldBeTrue();
+            stream.Current.Message.Id.ShouldBe(message.Id);
+        }, nodeCount: 1, nodeIds: OrderedNodeIds);
+    }
+
+    // With nodes ordered by ID, the local (first) node keeps partition 0 and hands over partition 1.
+    private const int LosePartitionOnJoin = 1;
+    private static readonly Guid[] OrderedNodeIds =
+        [.. Enumerable.Range(1, 5).Select(i => new Guid($"00000000-0000-0000-0000-00000000000{i}"))];
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task new_primary_passes_recovered_messages_on_to_the_new_replica(bool acknowledgeFirstAttempt)
+    {
+        await HandoffScenarioAsync(async (ctx, recovery, token) =>
+        {
+            var replica = ctx.Remotes[1];
+            if (!acknowledgeFirstAttempt)
+                ctx.Replication.Acknowledge = false;
+            var message = NewMessage(PartitionQueue(HandoffPartition));
+
+            recovery.SetResult([message]);
+
+            if (!acknowledgeFirstAttempt)
+            {
+                await WaitUntilAsync(() => ctx.Replication.CallsSnapshot().Length > 0, token);
+                ctx.Replication.Acknowledge = true;
+                await WaitUntilAsync(() => ctx.Replication.CallsSnapshot().Length > 1, token);
+            }
+
+            await WaitForCopyAsync(ctx, replica, message, token);
+            ctx.Queue.Store.GetMessage(PartitionQueue(HandoffPartition), message.Id).ShouldNotBeNull();
+            // The source node already has it
+            ctx.Replication.CallsSnapshot().ShouldAllBe(c => c.Endpoint.Port == ReplicationPort(ctx, replica));
+        });
+    }
+
+    [Fact]
+    public async Task new_primary_copies_the_partition_to_a_replica_assigned_after_the_recovery()
+    {
+        await HandoffScenarioAsync(async (ctx, recovery, token) =>
+        {
+            var message = NewMessage(PartitionQueue(HandoffPartition));
+            recovery.SetResult([message]);
+            await WaitForCopyAsync(ctx, ctx.Remotes[1], message, token);
+
+            // Node 3 is replaced by node 4, so this node keeps the partition but gets another replica
+            ctx.Remotes[1].State = NodeState.Dead;
+            var replacement = ctx.AddRemote(OrderedNodeIds[3]);
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeDead, ctx.Remotes[1]);
+            ctx.Assignment.GetAssignment(QueueName, HandoffPartition)!.ReplicaNodeId.ShouldBe(replacement.NodeId);
+
+            await WaitForCopyAsync(ctx, replacement, message, token);
+        });
+    }
+
+    [Fact]
+    public async Task recovering_node_passes_messages_on_when_the_partition_moved_during_the_recovery()
+    {
+        await HandoffScenarioAsync(async (ctx, recovery, token) =>
+        {
+            // A new last node becomes the primary of the partition while this node is still copying it
+            var newPrimary = ctx.AddRemote(LastNodeId);
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeJoined, newPrimary);
+            ctx.Assignment.GetAssignment(QueueName, HandoffPartition)!.PrimaryNodeId.ShouldBe(newPrimary.NodeId);
+            var message = NewMessage(PartitionQueue(HandoffPartition));
+
+            recovery.SetResult([message]);
+
+            await WaitForCopyAsync(ctx, newPrimary, message, token);
+        });
+    }
+
+    private const int HandoffPartition = 3;
+    private static readonly Guid LastNodeId = new("00000000-0000-0000-0000-000000000009");
+
+    /// <summary>
+    /// Nodes 1, 2 (local), 3 and 5 are active and partition 3 belongs to nodes 5 and 1. Node 1 leaves, so
+    /// it moves to nodes 2 and 3. The scenario decides when the copy from node 5 delivers its messages.
+    /// </summary>
+    private Task HandoffScenarioAsync(Func<ClusterScenario, TaskCompletionSource<Message[]>, CancellationToken, Task> scenario) =>
+        ClusterScenarioAsync(async (ctx, token) =>
+        {
+            var before = ctx.Assignment.GetAssignment(QueueName, HandoffPartition)!;
+            (before.PrimaryNodeId, before.ReplicaNodeId).ShouldBe((OrderedNodeIds[4], OrderedNodeIds[0]));
+            var recovery = new TaskCompletionSource<Message[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ctx.Replication.AsyncSyncHandler = async (queueName, after) =>
+                queueName == PartitionQueue(HandoffPartition) && after == null ? await recovery.Task : [];
+
+            ctx.Remotes[0].State = NodeState.Draining;
+            ctx.Coordinator.Raise(ClusterMembershipChangeType.NodeLeft, ctx.Remotes[0]);
+            var after = ctx.Assignment.GetAssignment(QueueName, HandoffPartition)!;
+            (after.PrimaryNodeId, after.ReplicaNodeId).ShouldBe((OrderedNodeIds[1], OrderedNodeIds[2]));
+
+            await scenario(ctx, recovery, token);
+        }, nodeCount: 4, nodeIds: [OrderedNodeIds[1], OrderedNodeIds[0], OrderedNodeIds[2], OrderedNodeIds[4]]);
+
+    private static int ReplicationPort(ClusterScenario ctx, NodeInfo node) => node.QueueEndpoint.Port + ctx.Config.GossipPortOffset + 1;
+
+    private static Task WaitForCopyAsync(ClusterScenario ctx, NodeInfo target, Message message, CancellationToken token) =>
+        WaitUntilAsync(() => ctx.Replication.CallsSnapshot().Any(c =>
+            c.Endpoint.Port == ReplicationPort(ctx, target) && c.Messages.Any(m => m.Id.Equals(message.Id))), token);
+
+    [Fact]
     public async Task asynchronous_mode_does_not_throw_when_replica_does_not_acknowledge()
     {
         await ClusterScenarioAsync(ctx =>
@@ -865,13 +1144,13 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         }, nodeCount, configure);
 
     private async Task ClusterScenarioAsync(Func<ClusterScenario, CancellationToken, Task> scenario, int nodeCount = 2,
-        Action<ClusterConfiguration>? configure = null)
+        Action<ClusterConfiguration>? configure = null, Guid[]? nodeIds = null)
     {
         await QueueScenarioAsync(config => config.WithDeadLetterQueue(), async (queue, token) =>
         {
             var partitioned = new PartitionedQueue(queue, new HashPartitionStrategy());
-            var local = NewNode(5000);
-            var remotes = Enumerable.Range(1, nodeCount - 1).Select(i => NewNode(5000 + i * 10)).ToList();
+            var local = NewNode(5000, nodeIds?[0]);
+            var remotes = Enumerable.Range(1, nodeCount - 1).Select(i => NewNode(5000 + i * 10, nodeIds?[i])).ToList();
             var coordinator = new FakeClusterCoordinator(local, remotes);
             var config = new ClusterConfiguration { NodeId = local.NodeId };
             configure?.Invoke(config);
@@ -887,9 +1166,9 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         }, TimeSpan.FromSeconds(5));
     }
 
-    private static NodeInfo NewNode(int port) => new()
+    private static NodeInfo NewNode(int port, Guid? nodeId = null) => new()
     {
-        NodeId = Guid.NewGuid(),
+        NodeId = nodeId ?? Guid.NewGuid(),
         QueueEndpoint = new IPEndPoint(IPAddress.Loopback, port),
         GossipEndpoint = new IPEndPoint(IPAddress.Loopback, port + 1),
         State = NodeState.Active
@@ -909,9 +1188,12 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
     {
         public NodeInfo NodeById(Guid nodeId) => Coordinator.GetMembers().Single(n => n.NodeId == nodeId);
 
-        public NodeInfo AddRemote()
+        public void JoinSecondNode() =>
+            Coordinator.Raise(ClusterMembershipChangeType.NodeJoined, AddRemote(OrderedNodeIds[1]));
+
+        public NodeInfo AddRemote(Guid? nodeId = null)
         {
-            var node = NewNode(6000 + Remotes.Count * 10);
+            var node = NewNode(6000 + Remotes.Count * 10, nodeId);
             Remotes.Add(node);
             Coordinator.Add(node);
             return node;
@@ -959,6 +1241,7 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         public List<(IPEndPoint Endpoint, string QueueName, IReadOnlyList<Message> Messages, long Epoch)> Calls { get; } = [];
         public List<(IPEndPoint Endpoint, string QueueName, MessageId? AfterMessageId)> SyncRequests { get; } = [];
         public Func<string, MessageId?, IReadOnlyList<Message>>? SyncHandler { get; set; }
+        public Func<string, MessageId?, Task<IReadOnlyList<Message>>>? AsyncSyncHandler { get; set; }
         public Func<Task<bool>>? TrimHandler { get; set; }
         private readonly List<(IPEndPoint Endpoint, string QueueName, IReadOnlyList<MessageId> MessageIds)> _trimRequests = [];
         public bool Acknowledge { get; set; } = true;
@@ -968,7 +1251,8 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         public Task<bool> ReplicateAsync(IPEndPoint replicaEndpoint, string queueName, IReadOnlyList<Message> messages,
             long epoch, CancellationToken cancellationToken = default)
         {
-            Calls.Add((replicaEndpoint, queueName, messages, epoch));
+            lock (Calls)
+                Calls.Add((replicaEndpoint, queueName, messages, epoch));
             return Task.FromResult(Acknowledge);
         }
 
@@ -977,6 +1261,8 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
         {
             lock (SyncRequests)
                 SyncRequests.Add((sourceEndpoint, queueName, afterMessageId));
+            if (AsyncSyncHandler != null)
+                return AsyncSyncHandler(queueName, afterMessageId);
             try
             {
                 return Task.FromResult(SyncHandler?.Invoke(queueName, afterMessageId) ?? []);
@@ -993,6 +1279,12 @@ public class ClusteredPartitionedQueueDecoratorTests(ITestOutputHelper output) :
             lock (_trimRequests)
                 _trimRequests.Add((replicaEndpoint, queueName, messageIds));
             return TrimHandler?.Invoke() ?? Task.FromResult(true);
+        }
+
+        public (IPEndPoint Endpoint, string QueueName, IReadOnlyList<Message> Messages, long Epoch)[] CallsSnapshot()
+        {
+            lock (Calls)
+                return [.. Calls];
         }
 
         public (IPEndPoint Endpoint, string QueueName, IReadOnlyList<MessageId> MessageIds)[] TrimRequestsSnapshot()

@@ -34,7 +34,7 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
     private readonly IMessageStore _store;
     private readonly IPEndPoint _replicationEndpoint;
     private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(30);
-    private const int MaxSyncPageMessages = 1000;
+    internal const int MaxSyncPageMessages = 1000;
     private const int SyncMessageOverheadBytes = 512;
 
     private readonly ILogger _logger;
@@ -474,7 +474,7 @@ public sealed class TcpReplicationProtocol : IReplicationProtocol
         return page;
     }
 
-    private static long EstimateSerializedSize(Message message) =>
+    internal static long EstimateSerializedSize(Message message) =>
         SyncMessageOverheadBytes
         + message.Data.Length * 4L / 3
         + (message.Queue.Length + message.SubQueue.Length + message.PartitionKey.Length) * 2L

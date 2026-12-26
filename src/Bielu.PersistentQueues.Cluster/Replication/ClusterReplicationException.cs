@@ -10,6 +10,9 @@ namespace Bielu.PersistentQueues.Cluster;
 /// <remarks>
 /// When a write fails, the message has already been stored (or forwarded) for the primary,
 /// so it is not lost, but it is under-replicated. Retrying the write can create a duplicate.
+/// The exception is a write rejected by <see cref="ClusterConfiguration.RequireReplicaForWrites"/>
+/// because no replica was available: nothing was stored, and it can be retried safely. The
+/// exception message says which case applies.
 /// </remarks>
 public sealed class ClusterReplicationException : Exception
 {

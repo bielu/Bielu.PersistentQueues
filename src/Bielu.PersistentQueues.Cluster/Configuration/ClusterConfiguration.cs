@@ -51,6 +51,25 @@ public sealed class ClusterConfiguration
     public ReplicationMode ReplicationMode { get; set; } = ReplicationMode.Synchronous;
 
     /// <summary>
+    /// Gets or sets whether a write to a partition is rejected when the partition has no available
+    /// replica. Requires <see cref="ReplicationMode.Synchronous"/> and a <see cref="ReplicationFactor"/> of 2.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// By default (<c>false</c>) the cluster stays writable without a replica. While an assigned replica
+    /// is unreachable, synchronous writes throw. Once that node is declared dead and no other node can
+    /// replace it, writes succeed with a single copy, and a warning is logged when that starts.
+    /// The same applies to a node that has not found any peers yet.
+    /// </para>
+    /// <para>
+    /// Set it to <c>true</c> to only accept writes that get two copies. Writes without an available
+    /// replica then throw <see cref="ClusterReplicationException"/> before anything is stored, so they
+    /// can be retried. A two-node cluster stops accepting partition writes while either node is down.
+    /// </para>
+    /// </remarks>
+    public bool RequireReplicaForWrites { get; set; }
+
+    /// <summary>
     /// Gets or sets the interval between heartbeat messages sent to other nodes.
     /// </summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(2);
@@ -142,7 +161,10 @@ public sealed class ClusterConfiguration
     /// Validates the configuration.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when a setting is outside its supported range.</exception>
-    /// <exception cref="ArgumentException">Thrown when the shared secret is too short or the advertised address cannot be used.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown when the shared secret is too short, the advertised address cannot be used, or
+    /// <see cref="RequireReplicaForWrites"/> is set without synchronous replication to a replica.
+    /// </exception>
     public void Validate()
     {
         ValidateReplicationFactor(ReplicationFactor);
@@ -159,6 +181,9 @@ public sealed class ClusterConfiguration
                 $"Replica trim interval must be zero (disabled) or between {MinTimerInterval} and {MaxTimerInterval}.");
         if (ReplicaTrimGracePeriod < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(ReplicaTrimGracePeriod), ReplicaTrimGracePeriod, "Replica trim grace period must not be negative.");
+        if (RequireReplicaForWrites && (ReplicationFactor < 2 || ReplicationMode != ReplicationMode.Synchronous))
+            throw new ArgumentException("Requiring a replica for writes needs synchronous replication and a replication factor of 2.",
+                nameof(RequireReplicaForWrites));
         ValidateSharedSecret(SharedSecret);
         if (AdvertisedAddress != null)
             ValidateAdvertisedAddress(AdvertisedAddress);
@@ -214,6 +239,8 @@ public enum ReplicationMode
     /// The write blocks until the replica acknowledges it. If the replica is assigned but
     /// unreachable or rejects the write, a <see cref="ClusterReplicationException"/> is thrown
     /// after the message has been stored on the primary, so retrying can create a duplicate.
+    /// When no replica is assigned, for example after the replica was declared dead, the write succeeds
+    /// with a single copy unless <see cref="ClusterConfiguration.RequireReplicaForWrites"/> is set.
     /// </summary>
     Synchronous,
 
