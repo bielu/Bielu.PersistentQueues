@@ -65,10 +65,6 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
     // cluster, so owning every partition is only a guess until the first peer is discovered.
     // Guarded by _reconcileLock.
     private readonly HashSet<string> _provisionalQueues = new();
-    // Partitions this node took over as primary, with the copy that brings in their messages. A replica
-    // can copy such a partition before that finishes, so this node passes the messages on.
-    // Guarded by _reconcileLock.
-    private readonly Dictionary<string, Task> _recoveries = new();
     private int _consumedLogOverflowed;
     private int _clusterStarted;
     private bool _disposed;
@@ -404,6 +400,8 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
         var queueName = message.QueueString
             ?? throw new InvalidOperationException("Message must have a queue name set.");
         var partitionAssignment = _assignment.GetAssignment(queueName, partition);
+        // Read together and once: the assignment is updated in place when ownership changes.
+        var primaryNodeId = partitionAssignment?.PrimaryNodeId ?? Guid.Empty;
         var replicaNodeId = partitionAssignment?.ReplicaNodeId ?? Guid.Empty;
         if (_config.RequireReplicaForWrites)
             ThrowIfReplicaUnavailable(PartitionConstants.FormatPartitionQueueName(queueName, partition), replicaNodeId);
@@ -417,8 +415,9 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
 
         var partitionQueueName = PartitionConstants.FormatPartitionQueueName(queueName, partition);
         var localNodeId = _coordinator.LocalNode.NodeId;
+        var isPrimary = primaryNodeId == localNodeId;
 
-        if (partitionAssignment.PrimaryNodeId == localNodeId)
+        if (isPrimary)
         {
             // This node is the primary — write locally
             _innerPartitionedQueue.EnqueueToPartition(message, partition);
@@ -427,12 +426,12 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
         {
             // This node is NOT the primary — forward to the correct primary
             var primaryNode = _coordinator.GetMembers()
-                .FirstOrDefault(n => n.NodeId == partitionAssignment.PrimaryNodeId);
+                .FirstOrDefault(n => n.NodeId == primaryNodeId);
 
             if (primaryNode == null || primaryNode.State != NodeState.Active)
             {
                 throw new InvalidOperationException(
-                    $"Primary node {partitionAssignment.PrimaryNodeId} for {partitionAssignment.PartitionKey} is not available.");
+                    $"Primary node {primaryNodeId} for {partitionAssignment.PartitionKey} is not available.");
             }
 
             // Use the existing Send() mechanism to forward to the primary
@@ -457,12 +456,22 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
         // primary or forwarded it: the primary's transport receiver stores forwarded messages
         // without going through this decorator, so it cannot replicate them itself.
         // The replica stores the message directly, so it must carry the partition sub-queue name.
-        // Uses the replica read at the start: the assignment is updated in place, and a replica that is
-        // unassigned during the write must not turn it into a silent single-copy write.
+        // Use a replica assigned during the write: it may have copied the partition before the message
+        // was stored. A replica that was only unassigned still fails the write below, so that it does
+        // not silently end up with a single copy.
+        if (_assignment.GetAssignment(queueName, partition)?.ReplicaNodeId is { } latestReplicaNodeId && latestReplicaNodeId != Guid.Empty)
+            replicaNodeId = latestReplicaNodeId;
+
         if (_config.ReplicationFactor > 1 && replicaNodeId != Guid.Empty)
         {
             var partitionMessage = message.WithQueue(partitionQueueName);
-            if (replicaNodeId == localNodeId)
+            if (replicaNodeId == localNodeId && isPrimary)
+            {
+                // This node became the replica during the write, so its copy is still the only one.
+                if (_config.RequireReplicaForWrites)
+                    OnReplicationFailed(partitionAssignment, $"Ownership of {partitionQueueName} changed during the write.");
+            }
+            else if (replicaNodeId == localNodeId)
                 Store.StoreIncoming(partitionMessage);
             else
                 ReplicateToReplica(partitionAssignment, replicaNodeId, partitionMessage, partitionQueueName);
@@ -695,7 +704,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
     /// primary of a partition it copies the partition from the previous primary (or, when that
     /// node is gone, from the previous replica, which holds the replicated copy). When it becomes
     /// the replica it copies the partition from the new primary. That primary may still be copying
-    /// the partition itself, so it passes on what it recovered once it is done.
+    /// the partition itself, so whenever a primary gets a new replica it also copies the partition to it.
     /// A node that joins a running cluster starts out assuming it owns everything. On first
     /// contact it therefore compares against the owners the cluster had without it, so that it
     /// also pulls the partitions it keeps as primary.
@@ -715,9 +724,6 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
             var withoutReplica = 0;
             foreach (var (key, current) in SnapshotAssignments())
             {
-                if (current.Primary != localNodeId)
-                    _recoveries.Remove(key);
-
                 if (!previous.TryGetValue(key, out var before))
                     continue;
 
@@ -727,16 +733,13 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
                 if (current.Primary == localNodeId && before.Primary != localNodeId)
                 {
                     var source = FindActiveNode(before.Primary) ?? FindActiveNode(before.Replica, exclude: localNodeId);
-                    if (source != null)
-                        _recoveries[key] = RecoverAsPrimaryAsync(key, source);
+                    _ = TakeOverAsPrimaryAsync(key, source);
                 }
-                else if (current.Primary == localNodeId && current.Replica != before.Replica && current.Replica != Guid.Empty &&
-                         _recoveries.TryGetValue(key, out var recovery))
+                else if (current.Primary == localNodeId && current.Replica != before.Replica && current.Replica != Guid.Empty)
                 {
-                    // The new replica may have copied the partition before the recovery finished.
+                    // The new replica also copies the partition itself, unless it never noticed that it
+                    // was considered dead. Either way it may miss messages this node stored meanwhile.
                     _ = CopyToReplicaAsync(key);
-                    if (recovery.IsCompleted)
-                        _recoveries.Remove(key);
                 }
                 else if (current.Replica == localNodeId && before.Replica != localNodeId)
                 {
@@ -794,29 +797,44 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
     }
 
     /// <summary>
-    /// Copies a partition this node became the primary of, then passes the recovered messages on to
-    /// the partition's other owner, which may have copied it from this node too early.
+    /// Brings in the messages of a partition this node became the primary of, then copies the partition
+    /// to its replica, which may have read it from this node before those messages arrived.
     /// </summary>
-    private async Task RecoverAsPrimaryAsync(string partitionQueueName, NodeInfo sourceNode)
+    private async Task TakeOverAsPrimaryAsync(string partitionQueueName, NodeInfo? sourceNode)
     {
-        // Also when the copy failed halfway: what did arrive still needs its second copy.
-        var recovered = await CatchUpSyncAsync(partitionQueueName, sourceNode).ConfigureAwait(false);
-        await ForwardAsync(partitionQueueName, () => recovered, () =>
+        if (sourceNode != null)
         {
-            // Usually only the replica. If the partition moved on during the copy, its new primary may
-            // have missed these messages as well. The source node already has them.
-            var (primary, replica) = GetOwners(partitionQueueName);
-            return new[] { primary, replica }.Where(id => id != sourceNode.NodeId);
-        }).ConfigureAwait(false);
+            // Also when the copy failed halfway: what did arrive still needs its second copy.
+            var recovered = await CatchUpSyncAsync(partitionQueueName, sourceNode).ConfigureAwait(false);
+
+            // If the partition moved on during the copy, its new owners may have missed these messages.
+            await ForwardAsync(partitionQueueName, () => recovered, () =>
+            {
+                var (primary, replica) = GetOwners(partitionQueueName);
+                return primary == _coordinator.LocalNode.NodeId
+                    ? []
+                    : new[] { primary, replica }.Where(id => id != sourceNode.NodeId);
+            }).ConfigureAwait(false);
+        }
+
+        await CopyToReplicaAsync(partitionQueueName, sourceNode?.NodeId).ConfigureAwait(false);
     }
 
-    /// <summary>Copies everything this node holds of a partition to its replica.</summary>
-    private Task CopyToReplicaAsync(string partitionQueueName) =>
-        ForwardAsync(partitionQueueName, () => Store.PersistedIncoming(partitionQueueName).Select(m => m.Id).ToList(), () =>
+    /// <summary>
+    /// Copies everything this node holds of a partition to its replica, except when that is
+    /// <paramref name="sourceNodeId"/>, which the messages just came from.
+    /// </summary>
+    private Task CopyToReplicaAsync(string partitionQueueName, Guid? sourceNodeId = null)
+    {
+        IEnumerable<Guid> GetReplica()
         {
             var (primary, replica) = GetOwners(partitionQueueName);
-            return primary == _coordinator.LocalNode.NodeId ? [replica] : [];
-        });
+            return primary == _coordinator.LocalNode.NodeId && replica != sourceNodeId ? [replica] : [];
+        }
+
+        return ForwardAsync(partitionQueueName,
+            () => Store.PersistedIncoming(partitionQueueName).Select(m => m.Id).ToList(), GetReplica);
+    }
 
     private (Guid Primary, Guid Replica) GetOwners(string partitionQueueName)
     {
@@ -841,6 +859,9 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
         await Task.Yield();
         try
         {
+            if (!getTargets().Any(id => id != Guid.Empty && id != _coordinator.LocalNode.NodeId))
+                return;
+
             // Leaves room for JSON framing and the base64 expansion, like a sync page.
             var byteBudget = _config.MaxPayloadBytes / 2;
             var batch = new List<Message>();
@@ -873,7 +894,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Could not pass on the recovered messages of {Partition}; they may have a single copy", partitionQueueName);
+            _logger.LogError(ex, "Could not copy {Partition} to its other owner; messages may have a single copy", partitionQueueName);
         }
     }
 
@@ -900,7 +921,7 @@ public sealed class ClusteredPartitionedQueueDecorator : IPartitionedQueue, ICon
             if (attempt == MaxSyncAttempts)
             {
                 throw new ClusterReplicationException(partitionQueueName,
-                    $"The owners of {partitionQueueName} did not acknowledge {batch.Count} recovered messages.");
+                    $"The owners of {partitionQueueName} did not acknowledge {batch.Count} messages.");
             }
 
             await Task.Delay(GetRetryDelay(attempt), _cts.Token).ConfigureAwait(false);
